@@ -51,9 +51,17 @@ pub struct AppEntry {
 }
 
 /// Subtracted from an alias match: two `fuzzy::score` tiers. An alias prefix
-/// match (700) ranks below a name word-prefix (800) or acronym (750) match;
-/// an exact alias match (800) ties a name word-prefix match.
+/// match (700) ranks below a name word-prefix (800) or acronym (750) match.
 pub const ALIAS_PENALTY: u32 = 200;
+/// Subtracted from an exact alias match instead: the whole alias typed
+/// (`cmd`, `winword`) scores 900, above a word of another app's name (Git
+/// CMD, 800) and below an exact name (1000).
+const EXACT_ALIAS_PENALTY: u32 = 100;
+
+/// An alias match's score after its penalty.
+fn alias_score(score: u32) -> u32 {
+    score.saturating_sub(if score >= 1000 { EXACT_ALIAS_PENALTY } else { ALIAS_PENALTY })
+}
 
 /// The bar opening re-reads what may have changed when the last read is older than this.
 pub const SHOW_REFRESH_AGE: Duration = Duration::from_secs(60);
@@ -135,14 +143,16 @@ fn store_aliases(name: &str, app_id: &str) -> Vec<String> {
 
 /// The stem of a shortcut's stored target when that is an `.exe`
 /// (`WINWORD.EXE` gives `winword`), normalised. `None` for other targets,
-/// generic hosts, or a stem the name already contains.
-fn shortcut_alias(name: &str, target: &str) -> Option<String> {
+/// a stem the name already contains, or a generic host given something to
+/// run (`has_args`): started with nothing after it, a host is that program
+/// itself (Command Prompt is `cmd.exe`, so `cmd` finds it).
+fn shortcut_alias(name: &str, target: &str, has_args: bool) -> Option<String> {
     let path = Path::new(target);
     if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
         return None;
     }
     let stem = path.file_stem()?.to_str()?;
-    if GENERIC_HOSTS.iter().any(|h| stem.eq_ignore_ascii_case(h)) {
+    if has_args && GENERIC_HOSTS.iter().any(|h| stem.eq_ignore_ascii_case(h)) {
         return None;
     }
     alias_for(name, stem)
@@ -157,7 +167,7 @@ fn add_shortcut_aliases(entries: &mut [AppEntry]) -> Targets {
     launch::with_com(|| {
         for e in entries.iter_mut().filter(|e| e.kind == AppKind::Shortcut) {
             if let Some((target, has_args)) = launch::shortcut_details(&e.target) {
-                e.aliases = shortcut_alias(&e.name, &target).into_iter().collect();
+                e.aliases = shortcut_alias(&e.name, &target, has_args).into_iter().collect();
                 if Path::new(&target).extension().is_some_and(|x| x.eq_ignore_ascii_case("exe")) {
                     found.exes.insert(e.target.clone(), target);
                 }
@@ -859,7 +869,7 @@ impl Provider for AppsProvider {
                     .iter()
                     .filter_map(|a| fuzzy::score_prenormalized(&needle, a))
                     .max()
-                    .map(|s| s.saturating_sub(ALIAS_PENALTY));
+                    .map(alias_score);
                 let score = fuzzy::score(text, &e.name).max(by_alias)?;
                 Some(ctx.row(e, score))
             })
@@ -1117,10 +1127,10 @@ mod tests {
 
     #[test]
     fn aliases_shorter_than_three_chars_are_dropped() {
-        assert_eq!(shortcut_alias("Some Tool", r"C:\x\st.exe"), None);
-        assert_eq!(shortcut_alias("Some Tool", r"C:\x\q.exe"), None);
+        assert_eq!(shortcut_alias("Some Tool", r"C:\x\st.exe", false), None);
+        assert_eq!(shortcut_alias("Some Tool", r"C:\x\q.exe", false), None);
         assert!(store_aliases("Some App", "Contoso.QX_x!App").is_empty());
-        assert_eq!(shortcut_alias("Some Tool", r"C:\x\stl.exe"), Some("stl".to_string()));
+        assert_eq!(shortcut_alias("Some Tool", r"C:\x\stl.exe", false), Some("stl".to_string()));
     }
 
     #[test]
@@ -1143,28 +1153,46 @@ mod tests {
     #[test]
     fn shortcut_alias_from_target_stem() {
         let word = r"C:\Program Files\Microsoft Office\root\Office16\WINWORD.EXE";
-        assert_eq!(shortcut_alias("Word", word), Some("winword".to_string()));
+        assert_eq!(shortcut_alias("Word", word, false), Some("winword".to_string()));
         // The name already has it.
-        assert_eq!(shortcut_alias("Visual Studio Code", r"C:\VS Code\Code.exe"), None);
-        assert_eq!(shortcut_alias("Some Doc", r"C:\docs\manual.pdf"), None); // not an .exe
-        assert_eq!(shortcut_alias("Some Tool", ""), None);
-        // Generic hosts: many unrelated shortcuts point at them.
+        assert_eq!(shortcut_alias("Visual Studio Code", r"C:\VS Code\Code.exe", false), None);
+        assert_eq!(shortcut_alias("Some Doc", r"C:\docs\manual.pdf", false), None); // not an .exe
+        assert_eq!(shortcut_alias("Some Tool", "", false), None);
+        // Generic hosts: many unrelated shortcuts point at them, passing
+        // what to run as arguments.
         for host in [
             r"C:\Windows\System32\cmd.exe",
             r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
         ] {
-            assert_eq!(shortcut_alias("Developer Prompt", host), None, "{host}");
+            assert_eq!(shortcut_alias("Developer Prompt", host, true), None, "{host}");
         }
-        assert_eq!(shortcut_alias("Discord", r"C:\Users\x\AppData\Local\Discord\Update.exe"), None);
+        assert_eq!(shortcut_alias("Discord", r"C:\Users\x\AppData\Local\Discord\Update.exe", true), None);
         let word = with_aliases(shortcut("Word", r"C:\w.lnk"), &["winword"]);
         let p = AppsProvider::with_entries(vec![word]);
         assert_eq!(p.query(&q("winword"))[0].title, "Word");
     }
 
     #[test]
+    fn a_host_started_with_nothing_after_it_is_that_program() {
+        // Command Prompt's own shortcut: cmd.exe and no arguments.
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        assert_eq!(shortcut_alias("Command Prompt", cmd, false), Some("cmd".to_string()));
+        let ps = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
+        assert_eq!(shortcut_alias("Windows PowerShell ISE", ps, false), None, "the name has it");
+        assert_eq!(shortcut_alias("PS", ps, false), Some("powershell".to_string()));
+        // So `cmd` puts Command Prompt above Git CMD and the developer prompts.
+        let p = AppsProvider::with_entries(vec![
+            shortcut("Git CMD", r"C:\git-cmd.lnk"),
+            shortcut("Developer Command Prompt for VS 2022", r"C:\dev.lnk"),
+            with_aliases(shortcut("Command Prompt", r"C:\cmd.lnk"), &["cmd"]),
+        ]);
+        assert_eq!(p.query(&q("cmd"))[0].title, "Command Prompt");
+    }
+
+    #[test]
     fn alias_equal_to_name_is_dropped() {
-        assert_eq!(shortcut_alias("Blender", r"C:\Program Files\Blender\blender.exe"), None);
-        assert_eq!(shortcut_alias("Notepad++", r"C:\Program Files\Notepad++\NOTEPAD++.EXE"), None);
+        assert_eq!(shortcut_alias("Blender", r"C:\Program Files\Blender\blender.exe", false), None);
+        assert_eq!(shortcut_alias("Notepad++", r"C:\Program Files\Notepad++\NOTEPAD++.EXE", false), None);
         let terminal = "Microsoft.WindowsTerminal_8wekyb3d8bbwe!App";
         assert!(store_aliases("Terminal", terminal).is_empty());
         // Spaces and separators ignored.
@@ -1184,7 +1212,10 @@ mod tests {
         let out = p.query(&q("winword"));
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].title.as_str(), out[0].score), ("WinWord", 1000));
-        assert_eq!((out[1].title.as_str(), out[1].score), ("Word", 1000 - ALIAS_PENALTY));
+        assert_eq!((out[1].title.as_str(), out[1].score), ("Word", 1000 - EXACT_ALIAS_PENALTY));
+        // Only part of the alias typed: the full penalty.
+        assert_eq!(p.query(&q("winw"))[1].score, alias_score(fuzzy::score("winw", "winword").unwrap()));
+        assert!(alias_score(900) == 900 - ALIAS_PENALTY);
         // The name score wins when it is the better one.
         assert_eq!(p.query(&q("word"))[0].title, "Word");
         assert_eq!(p.query(&q("word"))[0].score, 1000);
