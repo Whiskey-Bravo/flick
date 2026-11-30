@@ -185,7 +185,7 @@ impl UpdateSource for PluginSource {
         let Some(update) = found else {
             return Err("no update to install".into());
         };
-        crate::report::event(crate::report::Kind::Update, &format!("installing {}", update.version));
+        crate::report::event_now(crate::report::Kind::Update, &format!("installing {}", update.version));
         let installed = tauri::async_runtime::block_on(update.download_and_install(|_, _| {}, || {}));
         if let Err(e) = installed {
             crate::report::event(crate::report::Kind::Error, &format!("update: {e}"));

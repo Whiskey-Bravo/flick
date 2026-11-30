@@ -1598,7 +1598,7 @@ impl PressTarget for AppPress {
 /// starts the installer and ends the process without that event (it runs this
 /// as its `on_before_exit`). Safe to run more than once.
 pub(crate) fn on_exit(app: &AppHandle) {
-    report::event(report::Kind::Stop, "Flick quit");
+    report::event_now(report::Kind::Stop, "Flick quit");
     let state = app.try_state::<AppState>();
     quit_cleanup(state.as_ref().map(|s| s.providers.reminders.as_ref()));
     // Ends the helper, and with it the hook. Stopping waits for the helper

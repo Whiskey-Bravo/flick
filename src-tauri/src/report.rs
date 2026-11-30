@@ -84,6 +84,14 @@ pub fn init(dir: &Path) {
     }
 }
 
+/// As [`event`], written before returning: for the last words before the
+/// process ends (quit, installing an update), which the writer thread might
+/// not get to. Lines still queued may land after it.
+pub fn event_now(kind: Kind, text: &str) {
+    let Some(log) = LOG.get() else { return };
+    append_line(&log.dir.join(LOG_FILE), &line(kind, &scrub(text, &user_roots())));
+}
+
 /// Logs one event; the text is scrubbed first. Does nothing before [`init`].
 pub fn event(kind: Kind, text: &str) {
     let Some(log) = LOG.get() else { return };
@@ -129,7 +137,12 @@ fn trim_file(path: &Path, keep: usize) {
     }
     let mut out = lines[lines.len() - keep..].join("\n");
     out.push('\n');
-    let _ = std::fs::write(path, out);
+    // Written beside it and swapped in, so a reader never sees a half-written
+    // log. A line appended between the read and the swap is lost (rare).
+    let tmp = path.with_extension("log.tmp");
+    if std::fs::write(&tmp, out).is_ok() && std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
 }
 
 /// The user's own folders, longest first, with what replaces them.
@@ -143,13 +156,30 @@ fn user_roots() -> Vec<(String, &'static str)> {
     ] {
         if let Some(v) = std::env::var_os(var).and_then(|v| v.into_string().ok()) {
             let v = v.trim_end_matches(['\\', '/']).to_string();
-            if v.len() > 3 && !roots.iter().any(|(r, _)| r.eq_ignore_ascii_case(&v)) {
-                roots.push((v, label));
+            // Windows' 8.3 short form too (common in temp paths): it still
+            // shows part of the user name.
+            let short = short_path(&v);
+            for form in [Some(v), short].into_iter().flatten() {
+                if form.len() > 3 && !roots.iter().any(|(r, _)| r.eq_ignore_ascii_case(&form)) {
+                    roots.push((form, label));
+                }
             }
         }
     }
     roots.sort_by_key(|(r, _)| std::cmp::Reverse(r.len()));
     roots
+}
+
+/// The 8.3 short form of `path`, when Windows has one that differs.
+fn short_path(path: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    let wide = HSTRING::from(path);
+    let mut buf = [0u16; 520];
+    // SAFETY: a valid wide path and a buffer of its stated size.
+    let n = unsafe { GetShortPathNameW(&wide, Some(&mut buf)) } as usize;
+    let short = String::from_utf16(buf.get(..n)?).ok()?;
+    (n > 0 && !short.eq_ignore_ascii_case(path)).then_some(short)
 }
 
 /// `text` with every root replaced by its label, in any case and with either
@@ -260,16 +290,14 @@ pub fn install_panic_hook() {
     }));
 }
 
-/// Writes the crash line and the mark straight to `dir`. Never panics; false
-/// when nothing could be written.
+/// Writes the crash line and the mark straight to `dir`; false when nothing
+/// could be written. It runs inside the panic hook, where a second panic
+/// aborts the process, so everything here only returns errors and never
+/// panics (no unwraps, no indexing).
 fn record_panic(dir: &Path, message: &str, at: &str, thread: &str) -> bool {
-    let result = std::panic::catch_unwind(|| {
-        let text = scrub(&format!("{message} at {at} (thread {thread})"), &user_roots());
-        let logged = append_line(&dir.join(LOG_FILE), &line(Kind::Crash, &text));
-        let marked = std::fs::write(dir.join(MARK_FILE), b"1").is_ok();
-        logged && marked
-    });
-    result.unwrap_or(false)
+    let text = scrub(&format!("{message} at {at} (thread {thread})"), &user_roots());
+    let logged = append_line(&dir.join(LOG_FILE), &line(Kind::Crash, &text));
+    logged && std::fs::write(dir.join(MARK_FILE), b"1").is_ok()
 }
 
 /// Flick panicked since the crash was last reported or dismissed.

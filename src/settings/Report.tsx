@@ -1,14 +1,15 @@
-import { useEffect, useState } from "preact/hooks";
+import { useEffect, useRef, useState } from "preact/hooks";
 import { openReport, reportDetails } from "./api";
+import type { LeaveGuard } from "./listEditorLogic";
 import "./report.css";
-import { fullText, issueFields, issueUrl, type Details, type Draft, type Kind } from "./reportText";
+import { fullText, issueFields, issueUrl, linkCut, type Details, type Draft, type Kind } from "./reportText";
 
 const NOTE = "This will be public on GitHub. Read the preview first. The full report is also copied, in case GitHub asks you to sign in.";
 
 /** Report a problem or suggest an idea: the friend's words, a preview of
  * everything that goes out (any event or search line can be removed), and
  * "Open on GitHub". Nothing leaves the PC before that button. */
-export function Report() {
+export function Report({ guard }: { guard: LeaveGuard }) {
   const [details, setDetails] = useState<Details | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>({
@@ -22,9 +23,25 @@ export function Report() {
   });
   const [sent, setSent] = useState<{ ok: true } | { ok: false; reason: string } | null>(null);
 
+  // Fresh details when the window comes back (new events, a new crash),
+  // unless lines were already removed: their places would shift.
+  const untouched = draft.removedEvents.size === 0 && draft.removedSearches.size === 0;
   useEffect(() => {
-    reportDetails().then(setDetails, (e) => setLoadError(String(e)));
+    const load = () => reportDetails().then(setDetails, (e) => setLoadError(String(e)));
+    load();
+    const onFocus = () => {
+      if (untouchedRef.current) load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
   }, []);
+  const untouchedRef = useRef(untouched);
+  untouchedRef.current = untouched;
+
+  // Leaving with a typed report that wasn't opened on GitHub asks first.
+  const unsent = (draft.happened + draft.expected + draft.idea).trim() !== "" && !sent?.ok;
+  guard.current = async () => !unsent || window.confirm("Leave without sending the report?");
+  useEffect(() => () => void (guard.current = null), []);
 
   const patch = (p: Partial<Draft>) => {
     setDraft((d) => ({ ...d, ...p }));
@@ -148,6 +165,12 @@ export function Report() {
         {sent?.ok && <span class="ok">Opened in your browser. The report is on your clipboard too.</span>}
       </div>
       {sent && !sent.ok && <p class="error">Could not open GitHub: {sent.reason}</p>}
+      {details && ready && linkCut(draft, details) && (
+        <p class="hint">
+          The report is too long for GitHub's link, so part of it is left out there. It is on your clipboard: paste it into
+          the issue on GitHub.
+        </p>
+      )}
       <p class="hint">{NOTE}</p>
     </div>
   );

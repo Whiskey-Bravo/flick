@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import bugYml from "../../.github/ISSUE_TEMPLATE/bug.yml?raw";
 import ideaYml from "../../.github/ISSUE_TEMPLATE/idea.yml?raw";
-import { ISSUE_BASE, PASTE_NOTE, fullText, issueFields, issueTitle, issueUrl, type Details, type Draft } from "./reportText";
+import { ISSUE_BASE, PASTE_NOTE, fullText, issueFields, issueTitle, issueUrl, linkCut, type Details, type Draft } from "./reportText";
 
 const details: Details = {
   version: "0.16.2",
@@ -83,6 +83,21 @@ describe("report text", () => {
     expect(url.length).toBeLessThanOrEqual(7500);
     expect(new URL(url).searchParams.get("events")).toBe(PASTE_NOTE);
     expect(new URL(issueUrl(draft({ happened: "a" }), details)).searchParams.get("events")).toContain("started");
+    expect(linkCut(draft({ happened: "a" }), long)).toBe(true);
+    expect(linkCut(draft({ happened: "a" }), details)).toBe(false);
+  });
+
+  it("any long text is shortened until the link fits", () => {
+    const huge = "Zeile 😀 & mehr\n".repeat(800);
+    for (const d of [draft({ happened: huge, expected: huge, includeSearches: true }), draft({ kind: "idea", idea: huge })]) {
+      const url = issueUrl(d, details);
+      expect(url.length).toBeLessThanOrEqual(7500);
+      expect(linkCut(d, details)).toBe(true);
+      const params = new URL(url).searchParams;
+      const kept = params.get(d.kind === "idea" ? "idea" : "what") ?? "";
+      expect(kept.endsWith("(the rest is on your clipboard)")).toBe(true);
+      expect(kept.length).toBeGreaterThan(100);
+    }
   });
 
   it("the GitHub forms have exactly the fields Flick fills", () => {

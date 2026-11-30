@@ -23,11 +23,13 @@ export function App() {
   const snippetsGuard: LeaveGuard = useRef(null);
   const workspacesGuard: LeaveGuard = useRef(null);
   const hotkeysGuard: LeaveGuard = useRef(null);
+  const reportGuard: LeaveGuard = useRef(null);
   const guards: Partial<Record<Tab, LeaveGuard>> = {
     shortcuts: shortcutsGuard,
     snippets: snippetsGuard,
     workspaces: workspacesGuard,
     hotkeys: hotkeysGuard,
+    report: reportGuard,
   };
   /** True when the open editor (if any) lets us leave. */
   const mayLeaveTab = async (): Promise<boolean> => {
@@ -148,7 +150,7 @@ export function App() {
         {state !== null && tab === "workspaces" && <Workspaces state={state} guard={workspacesGuard} />}
         {state !== null && tab === "hotkeys" && <Hotkeys state={state} guard={hotkeysGuard} />}
         {tab === "updates" && <Updates />}
-        {tab === "report" && <Report />}
+        {tab === "report" && <Report guard={reportGuard} />}
       </fieldset>
     </div>
   );

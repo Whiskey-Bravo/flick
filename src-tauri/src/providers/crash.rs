@@ -1,6 +1,6 @@
 //! After a crash: the empty bar's first row offers to report it. Enter opens
-//! the Report page (the crash is in the events log); Ctrl+Enter dismisses it.
-//! Either way the offer is gone until the next crash.
+//! the Report page (the crash is in the events log), and the offer stays until
+//! the report is opened on GitHub; Ctrl+Enter dismisses it.
 
 use std::sync::Arc;
 
@@ -68,11 +68,13 @@ impl Provider for CrashProvider {
         if id != ID {
             return Err("unknown item".into());
         }
-        (self.mark.clear)();
         if modifier == Modifier::None {
+            // The page reads the mark to say the crash is included; sending
+            // the report clears it (`open_report`).
             (self.open_report)()?;
             Ok(Outcome::Hide)
         } else {
+            (self.mark.clear)();
             Ok(Outcome::Removed)
         }
     }
@@ -117,11 +119,13 @@ mod tests {
     }
 
     #[test]
-    fn enter_reports_and_ctrl_enter_dismisses_both_clear_it() {
+    fn enter_opens_the_report_with_the_crash_still_marked_ctrl_enter_dismisses() {
+        // The Report page reads the mark to say the crash is included; sending
+        // the report clears it (`open_report`).
         let (p, crashed, opened) = provider();
         assert_eq!(p.activate(ID, Modifier::None), Ok(Outcome::Hide));
         assert_eq!(opened.load(Ordering::SeqCst), 1);
-        assert!(!crashed.load(Ordering::SeqCst));
+        assert!(crashed.load(Ordering::SeqCst));
 
         let (p, crashed, opened) = provider();
         assert_eq!(p.activate(ID, Modifier::Ctrl), Ok(Outcome::Removed));

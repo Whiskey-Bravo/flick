@@ -91,10 +91,36 @@ function link(d: Draft, fields: Record<string, string>): string {
   return ISSUE_BASE + params.toString();
 }
 
-/** The pre-filled new-issue link; a log too long for it is replaced by a note. */
+/** Ends a text shortened to fit the link. */
+export const CUT_NOTE = "… (the rest is on your clipboard)";
+const ON_CLIPBOARD = "(on your clipboard)";
+
+/** The pre-filled new-issue link, at most `max` characters: first the log is
+ * replaced by a note, then the searches, then the longest of the friend's own
+ * texts is shortened step by step. The full report is on the clipboard. */
 export function issueUrl(d: Draft, details: Details, max = MAX_URL): string {
   const fields = issueFields(d, details);
-  const full = link(d, fields);
-  if (full.length <= max || fields.events === undefined) return full;
-  return link(d, { ...fields, events: PASTE_NOTE });
+  let url = link(d, fields);
+  if (url.length <= max) return url;
+  if (fields.events !== undefined) fields.events = PASTE_NOTE;
+  url = link(d, fields);
+  if (url.length <= max) return url;
+  if (fields.searches !== undefined) fields.searches = ON_CLIPBOARD;
+  url = link(d, fields);
+  const texts = ["what", "expected", "idea"].filter((id) => fields[id] !== undefined);
+  const original: Record<string, string[]> = Object.fromEntries(texts.map((id) => [id, [...fields[id]]]));
+  const kept: Record<string, number> = Object.fromEntries(texts.map((id) => [id, original[id].length]));
+  while (url.length > max) {
+    const longest = texts.reduce((a, b) => (kept[b] > kept[a] ? b : a), texts[0]);
+    if (longest === undefined || kept[longest] === 0) break;
+    kept[longest] = Math.floor(kept[longest] * 0.8);
+    fields[longest] = original[longest].slice(0, kept[longest]).join("") + CUT_NOTE;
+    url = link(d, fields);
+  }
+  return url;
+}
+
+/** Whether the link leaves something out (the page then says it's on the clipboard). */
+export function linkCut(d: Draft, details: Details, max = MAX_URL): boolean {
+  return issueUrl(d, details, max) !== link(d, issueFields(d, details));
 }
