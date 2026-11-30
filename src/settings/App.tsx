@@ -1,6 +1,6 @@
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useEffect, useRef, useState } from "preact/hooks";
-import { onSettingsChanged, settingsOpenFile, settingsState, type SettingsState } from "./api";
+import { onSettingsChanged, onTabRequested, settingsOpenFile, settingsState, type SettingsState } from "./api";
 import { Answers } from "./Answers";
 import { Appearance } from "./Appearance";
 import { General } from "./General";
@@ -9,14 +9,15 @@ import { Hotkeys } from "./Hotkeys";
 import type { LeaveGuard } from "./listEditorLogic";
 import { Shortcuts } from "./Shortcuts";
 import { Snippets } from "./Snippets";
+import { Report } from "./Report";
 import { Updates } from "./Updates";
 import { Workspaces } from "./Workspaces";
-import { TABS, TAB_LABELS, nextTab, type Tab } from "./tabs";
+import { TABS, TAB_LABELS, nextTab, tabFromSearch, type Tab } from "./tabs";
 
 export function App() {
   const [state, setState] = useState<SettingsState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [tab, setTab] = useState<Tab>("general");
+  const [tab, setTab] = useState<Tab>(() => tabFromSearch(window.location.search) ?? "general");
   // Each editing tab sets its guard while it is open; it asks Save / Discard / Stay.
   const shortcutsGuard: LeaveGuard = useRef(null);
   const snippetsGuard: LeaveGuard = useRef(null);
@@ -83,6 +84,18 @@ export function App() {
     };
   }, []);
 
+  // Rust asks for a tab (the bar's `report`, the tray) while the window is open:
+  // through goTo, so an editor with unsaved changes still asks first.
+  useEffect(() => {
+    const off = onTabRequested((t) => {
+      const next = tabFromSearch(`?tab=${encodeURIComponent(t)}`);
+      if (next) void goTo(next);
+    });
+    return () => {
+      off.then((f) => f()).catch(() => {});
+    };
+  }, []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key === "Tab") {
@@ -122,8 +135,9 @@ export function App() {
           <button onClick={() => settingsOpenFile().catch(() => {})}>Open the file</button>
         </div>
       )}
-      {/* While the file is broken every input inside is disabled. */}
-      <fieldset class="page" disabled={broken}>
+      {/* While the file is broken every input inside is disabled, except on
+          Report: a broken config is something worth reporting. */}
+      <fieldset class="page" disabled={broken && tab !== "report"}>
         <h1>{TAB_LABELS[tab]}</h1>
         {state !== null && tab === "general" && <General state={state} />}
         {state !== null && tab === "appearance" && <Appearance state={state} />}
@@ -134,6 +148,7 @@ export function App() {
         {state !== null && tab === "workspaces" && <Workspaces state={state} guard={workspacesGuard} />}
         {state !== null && tab === "hotkeys" && <Hotkeys state={state} guard={hotkeysGuard} />}
         {tab === "updates" && <Updates />}
+        {tab === "report" && <Report />}
       </fieldset>
     </div>
   );

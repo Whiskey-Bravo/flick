@@ -1,0 +1,24 @@
+.rp { max-width: 640px; }
+.rp-kinds { margin: 0 0 16px; }
+.rp .rp-kind.active { border-color: var(--accent); color: var(--text); }
+.rp textarea { width: 100%; box-sizing: border-box; resize: vertical; line-height: 1.4; }
+.rp .check { margin: 4px 0 16px; }
+.rp-preview { margin: 8px 0 12px; }
+.rp-block { margin: 0 0 12px; }
+.rp-head { font-weight: 600; margin: 0 0 4px; }
+.rp-preview pre,
+.rp-lines {
+  margin: 0;
+  padding: 8px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  max-height: 180px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.rp-lines { list-style: none; }
+.rp-lines li { display: flex; align-items: flex-start; gap: 8px; padding: 1px 0; }
+.rp-lines code { flex: 1; min-width: 0; font-size: 12px; white-space: pre-wrap; word-break: break-word; }
+.rp .rp-remove { flex: none; padding: 0 6px; line-height: 1.2; font-size: 13px; }
