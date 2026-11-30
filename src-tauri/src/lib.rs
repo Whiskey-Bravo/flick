@@ -39,6 +39,7 @@ mod ranking;
 mod refresh;
 mod reminders;
 mod report;
+mod report_cmd;
 mod settings;
 mod settings_window;
 mod shell_menu;
@@ -1119,7 +1120,9 @@ pub fn run() {
             appearance,
             updates::settings_update_status,
             updates::settings_check_now,
-            updates::settings_install_update
+            updates::settings_install_update,
+            report_cmd::report_details,
+            report_cmd::open_report
         ])
         // Result-row icons. Answered on the icon workers, never on this thread.
         .register_asynchronous_uri_scheme_protocol(icon::SCHEME, move |_ctx, request, responder| {
@@ -1159,9 +1162,16 @@ fn save_qr_window(app: AppHandle, notifier: Arc<dyn Notifier>) -> impl Fn(&str) 
 /// hotkey → tray → config watcher. Nothing here may stop startup, and nothing
 /// here scans the disk: every index is built on a background thread.
 fn setup(app: &AppHandle) {
+    let path = config::config_path();
+    // First: the events log and the crash catcher, so even a crash during
+    // the rest of the start is recorded for a report.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        report::init(dir);
+        report::install_panic_hook();
+    }
     // Whether folder rows offer "Open in Claude"; looked at again on reload.
     launch::set_claude_app();
-    let path = config::config_path();
     let first_run = !path.exists();
     cloud_roots::shared().refresh_if_due();
     let loaded = config::load(&path, None);
@@ -1326,6 +1336,7 @@ fn setup(app: &AppHandle) {
     }
 
     emit_config_error(app, join_errors(loaded.error, hotkey_error));
+    report::event(report::Kind::Start, &format!("Flick {} started", app.package_info().version));
 }
 
 /// Start at login, in the background (Task Scheduler and the registry block):
@@ -1565,6 +1576,7 @@ impl PressTarget for AppPress {
 /// starts the installer and ends the process without that event (it runs this
 /// as its `on_before_exit`). Safe to run more than once.
 pub(crate) fn on_exit(app: &AppHandle) {
+    report::event(report::Kind::Stop, "Flick quit");
     let state = app.try_state::<AppState>();
     quit_cleanup(state.as_ref().map(|s| s.providers.reminders.as_ref()));
     // Ends the helper, and with it the hook. Stopping waits for the helper
@@ -1783,6 +1795,9 @@ fn join_errors(a: Option<String>, b: Option<String>) -> Option<String> {
 
 /// Stores the error for later shows, then emits it now.
 fn emit_config_error(app: &AppHandle, error: Option<String>) {
+    if let Some(e) = &error {
+        report::event(report::Kind::Error, &format!("config: {e}"));
+    }
     *app.state::<AppState>().config_error.lock().unwrap_or_else(|e| e.into_inner()) = error.clone();
     let _ = app.emit_to(window::LABEL, "config:error", error);
 }

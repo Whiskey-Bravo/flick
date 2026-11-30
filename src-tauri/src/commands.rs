@@ -5,6 +5,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use crate::launch;
+use crate::report;
 use crate::provider::{Action, Modifier, Outcome, ResultItem, Then};
 use crate::providers::path::Unfolded;
 use crate::window;
@@ -18,9 +19,35 @@ use crate::AppState;
 #[tauri::command(async)]
 pub fn query(text: String, scope: Option<String>, seq: Option<u64>, state: State<AppState>) -> Option<Vec<ResultItem>> {
     let timer = crate::timing::query_timer();
+    let began = std::time::Instant::now();
     let rows = state.engine.query_newest(&text, scope.as_deref(), seq.unwrap_or(0));
     timer.finish(&text, rows.as_ref().map_or(0, Vec::len));
+    // Memory only, for a report the user chooses to send with searches.
+    report::note_search(&text);
+    let took = began.elapsed().as_millis();
+    if took >= SLOW_SEARCH_MS {
+        report::event(report::Kind::Slow, &format!("search took {took} ms"));
+    }
     rows
+}
+
+/// A search taking this long goes in the events log.
+const SLOW_SEARCH_MS: u128 = 300;
+
+/// The events-log line for an activation (`what` is `open` or the action's
+/// name): names only, never the item. A cancelled UAC prompt is no event.
+fn outcome_event(provider: &str, what: &str, result: &Result<Outcome, String>) -> Option<(report::Kind, String)> {
+    match result {
+        Ok(_) => Some((report::Kind::Action, format!("{provider}: {what}"))),
+        Err(e) if e == launch::CANCELLED => None,
+        Err(e) => Some((report::Kind::Error, format!("{provider}: {what} failed: {e}"))),
+    }
+}
+
+fn log_outcome(provider: &str, what: &str, result: &Result<Outcome, String>) {
+    if let Some((kind, text)) = outcome_event(provider, what, result) {
+        report::event(kind, &text);
+    }
 }
 
 /// The fresh row of a live row (the clock), for the bar's once-a-second refresh.
@@ -119,10 +146,12 @@ pub async fn activate(
 ) -> Result<Outcome, String> {
     let engine = state.engine.clone();
     let started = window::shows();
+    let name = provider.clone();
     let result = tauri::async_runtime::spawn_blocking(move || engine.activate(&provider, &id, modifier, &text, scope.as_deref()))
         .await
         .map_err(|e| format!("activation failed: {e}"))
         .and_then(|r| r);
+    log_outcome(&name, "open", &result);
     let (result, after) = settle(result, modifier);
     finish(&app, after_for(after, started, window::shows()));
     result
@@ -172,10 +201,13 @@ pub async fn act(
 ) -> Result<Outcome, String> {
     let engine = state.engine.clone();
     let started = window::shows();
+    let name = provider.clone();
+    let what = serde_json::to_string(&action).unwrap_or_default().trim_matches('"').to_string();
     let result = tauri::async_runtime::spawn_blocking(move || engine.act(&provider, &id, action))
         .await
         .map_err(|e| format!("action failed: {e}"))
         .and_then(|r| r);
+    log_outcome(&name, &what, &result);
     let (result, after) = settle(result, Modifier::None);
     finish(&app, after_for(after, started, window::shows()));
     result
@@ -256,6 +288,15 @@ mod tests {
 
     use super::*;
     use crate::launch;
+
+    #[test]
+    fn activations_become_names_only_events() {
+        let ok = outcome_event("apps", "open", &Ok(Outcome::Hide)).unwrap();
+        assert_eq!(ok, (report::Kind::Action, "apps: open".to_string()));
+        let err = outcome_event("files", "rename", &Err("File not found".into())).unwrap();
+        assert_eq!(err, (report::Kind::Error, "files: rename failed: File not found".to_string()));
+        assert_eq!(outcome_event("apps", "open", &Err(launch::CANCELLED.into())), None, "a declined UAC prompt");
+    }
 
     #[test]
     fn live_rows_come_only_from_the_answers_provider() {

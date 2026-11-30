@@ -526,7 +526,7 @@ fn acrylic_possible(build: Option<u32>, transparency: Option<u32>) -> bool {
     build.is_some_and(|b| b >= 22621) && transparency != Some(0)
 }
 
-mod registry {
+pub(crate) mod registry {
     use windows::core::{w, PCWSTR};
     use windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ};
 
