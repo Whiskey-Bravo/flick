@@ -1,5 +1,5 @@
 name: Problem
-description: Something in Flick went wrong. Easiest from Flick itself: type "report".
+description: 'Something in Flick went wrong. Easiest from Flick itself: type "report".'
 labels: [bug]
 body:
   - type: textarea
