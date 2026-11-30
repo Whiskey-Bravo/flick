@@ -596,7 +596,14 @@ pub fn hide(app: &AppHandle) {
     }
     let _ = app.emit_to(LABEL, "bar:hidden", ());
     if let Some(w) = bar(app) {
+        // The bar hides itself (Esc, Enter, the hotkey) rather than having
+        // lost the focus to a click elsewhere: then the focus is handed back.
+        // SAFETY: no arguments.
+        let had_focus = w.hwnd().is_ok_and(|h| unsafe { GetForegroundWindow() } == HWND(h.0 as _));
         let _ = w.hide();
+        if had_focus {
+            crate::taskbar::after_own_hide(app, crate::paste::previous());
+        }
     }
     crate::taskbar::lower(app);
     // The picture of what was behind the bar is held only while it is open.

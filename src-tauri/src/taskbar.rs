@@ -201,6 +201,76 @@ pub fn lower(app: &AppHandle) {
     });
 }
 
+/// Where the focus goes after the bar hid itself (Esc, Enter, the hotkey).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandBack {
+    /// Windows gave it to something else: leave it there.
+    Leave,
+    /// To the window the user was in before the bar opened.
+    To(isize),
+    /// To the desktop.
+    Desktop,
+}
+
+/// When the bar hides, Windows gives the focus to the next window in line,
+/// and an open taskbar is first in line (it is always on top). An
+/// auto-hiding taskbar never hides while it has the focus, so it would stay
+/// up until the next click elsewhere. `previous`: the window the user was in
+/// and whether it can take the focus (exists, shown, not minimised, not a
+/// taskbar).
+fn hand_back(front_is_taskbar: bool, previous: Option<(isize, bool)>) -> HandBack {
+    if !front_is_taskbar {
+        return HandBack::Leave;
+    }
+    match previous {
+        Some((hwnd, true)) => HandBack::To(hwnd),
+        _ => HandBack::Desktop,
+    }
+}
+
+/// Whether `hwnd` is a taskbar (the main one or one on another monitor).
+fn is_taskbar(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut buf = [0u16; 64];
+    // SAFETY: a read into a buffer of its stated size.
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) } as usize;
+    let class = String::from_utf16_lossy(buf.get(..n).unwrap_or_default());
+    class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
+}
+
+/// The bar hid itself while it had the focus: if Windows then gave the focus
+/// to an auto-hiding taskbar, it goes to the window the user was in (or the
+/// desktop) instead, so the taskbar can hide. Called right after the bar was
+/// hidden; runs on the main thread, after the hide.
+pub fn after_own_hide(app: &AppHandle, previous: Option<isize>) {
+    let _ = app.run_on_main_thread(move || {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetShellWindow, IsIconic, IsWindow, IsWindowVisible, SetForegroundWindow,
+        };
+        if !auto_hides() {
+            return;
+        }
+        // SAFETY: plain reads on window handles; a stale handle reads as not usable.
+        let (front, usable) = unsafe {
+            let front = GetForegroundWindow();
+            let usable = previous.map(|p| {
+                let h = HWND(p as _);
+                (p, IsWindow(Some(h)).as_bool() && IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() && !is_taskbar(h))
+            });
+            (front, usable)
+        };
+        let target = match hand_back(!front.is_invalid() && is_taskbar(front), usable) {
+            HandBack::Leave => return,
+            HandBack::To(h) => HWND(h as _),
+            // SAFETY: no arguments.
+            HandBack::Desktop => unsafe { GetShellWindow() },
+        };
+        // SAFETY: a plain call on a window handle; Flick had the focus a
+        // moment ago, so Windows lets it pass it on.
+        let _ = unsafe { SetForegroundWindow(target) };
+    });
+}
+
 /// Whether the taskbar is set to hide automatically.
 fn auto_hides() -> bool {
     let mut data = APPBARDATA { cbSize: std::mem::size_of::<APPBARDATA>() as u32, ..Default::default() };
@@ -418,6 +488,18 @@ mod tests {
         assert_eq!(after_message(false, 0), Message::Wait);
         assert_eq!(after_message(false, MESSAGE_WAIT_MS - 1), Message::Wait);
         assert_eq!(after_message(false, MESSAGE_WAIT_MS), Message::Fallback);
+    }
+
+    #[test]
+    fn after_the_bar_hid_itself_the_taskbar_never_keeps_the_focus() {
+        // Windows gave the focus to something else: leave it.
+        assert_eq!(hand_back(false, Some((7, true))), HandBack::Leave);
+        assert_eq!(hand_back(false, None), HandBack::Leave);
+        // It gave it to the (auto-hiding) taskbar, which then stays up: back to
+        // the window the user was in, or the desktop when that one can't take it.
+        assert_eq!(hand_back(true, Some((7, true))), HandBack::To(7));
+        assert_eq!(hand_back(true, Some((7, false))), HandBack::Desktop);
+        assert_eq!(hand_back(true, None), HandBack::Desktop);
     }
 
     #[test]
