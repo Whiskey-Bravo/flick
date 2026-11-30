@@ -27,14 +27,19 @@ pub fn settings_pairs(c: &Config) -> Vec<(String, String)> {
     let on = |b: bool| if b { "on" } else { "off" }.to_string();
     vec![
         ("hotkey".into(), c.hotkey.clone()),
-        ("theme".into(), c.theme.clone()),
-        ("animations".into(), c.animations.clone()),
+        // Empty means the default (see `Config`).
+        ("theme".into(), or_default(&c.theme, "dark")),
+        ("animations".into(), or_default(&c.animations, "minimal")),
         ("win_key".into(), on(c.win_key)),
         ("show_taskbar".into(), on(c.show_taskbar)),
         ("online".into(), on(c.online)),
         ("tab_completion".into(), on(c.tab_completion)),
         ("history".into(), on(c.history)),
     ]
+}
+
+fn or_default(value: &str, default: &str) -> String {
+    if value.trim().is_empty() { default.into() } else { value.into() }
 }
 
 /// "Windows 11 build 26300" from the build number (11 from build 22000 on).
@@ -107,6 +112,9 @@ mod tests {
         assert_eq!(pairs[3].1, "on");
         assert_eq!(pairs[5].1, "off");
         assert_eq!(pairs[0].1, c.hotkey);
+        // Unset: the default the bar uses, never an empty value.
+        let plain = settings_pairs(&Config { theme: String::new(), animations: String::new(), ..Config::default() });
+        assert_eq!((plain[1].1.as_str(), plain[2].1.as_str()), ("dark", "minimal"));
     }
 
     #[test]
