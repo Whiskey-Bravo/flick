@@ -100,6 +100,17 @@ describe("report text", () => {
     }
   });
 
+  it("the GitHub forms are valid YAML: no unquoted value holds a colon and a space", () => {
+    // GitHub drops a broken form silently and opens a blank issue instead.
+    for (const yml of [bugYml, ideaYml]) {
+      for (const line of yml.split(/\r?\n/)) {
+        const m = line.match(/^\s*-?\s*[\w-]+:\s+(.*)$/);
+        if (!m || /^["'|>\[{]/.test(m[1])) continue;
+        expect(m[1], line).not.toMatch(/:\s/);
+      }
+    }
+  });
+
   it("the GitHub forms have exactly the fields Flick fills", () => {
     const ids = (yml: string) => [...yml.matchAll(/^\s+id:\s*(\S+)/gm)].map((m) => m[1]).sort();
     const bug = issueFields(draft({ includeSearches: true }), details);
