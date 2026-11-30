@@ -9,6 +9,7 @@ pub mod chores;
 pub mod claude;
 pub mod files;
 mod files_scan;
+pub mod crash;
 pub mod flick;
 pub mod games;
 pub mod history;

@@ -177,5 +177,12 @@ export const settingsOpenFile = () => invoke<void>("settings_open_file");
 export const onAnswersReady = (handler: () => void): Promise<UnlistenFn> => listen("answers:ready", handler);
 
 /** Runs `handler` after every config reload. */
+/** What a report can carry (see `reportText.ts`). */
+export const reportDetails = () => invoke<import("./reportText").Details>("report_details");
+/** Copies the report and opens the pre-filled GitHub issue. */
+export const openReport = (url: string, text: string) => invoke<void>("open_report", { url, text });
+/** Rust asks an open window to show a tab (the bar's `report`, the tray). */
+export const onTabRequested = (handler: (tab: string) => void): Promise<UnlistenFn> =>
+  listen<string>("settings:tab", (e) => handler(e.payload));
 export const onSettingsChanged = (handler: () => void): Promise<UnlistenFn> =>
   listen("settings:changed", handler);

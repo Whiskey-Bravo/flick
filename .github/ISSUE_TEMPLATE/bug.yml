@@ -1,0 +1,32 @@
+name: Problem
+description: Something in Flick went wrong. Easiest from Flick itself: type "report".
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+  - type: textarea
+    id: details
+    attributes:
+      label: Details
+      description: Flick and Windows version and the main settings (filled in by Flick).
+      render: text
+  - type: textarea
+    id: events
+    attributes:
+      label: Recent events
+      description: Flick's events log (filled in by Flick; user folders are replaced by %USERPROFILE%).
+      render: text
+  - type: textarea
+    id: searches
+    attributes:
+      label: Last searches
+      description: Only if you chose to include them.
+      render: text

@@ -38,6 +38,8 @@ mod quote;
 mod ranking;
 mod refresh;
 mod reminders;
+mod report;
+mod report_cmd;
 mod settings;
 mod settings_window;
 mod shell_menu;
@@ -94,6 +96,7 @@ use providers::answers::{AnswersConfig, AnswersProvider, DUCKDUCKGO};
 use providers::apps::AppsProvider;
 use providers::clips::ClipsProvider;
 use providers::files::FilesProvider;
+use providers::crash::{CrashMark, CrashProvider, ReportOpener};
 use providers::flick::{FlickProvider, Opener};
 use providers::path::PathProvider;
 use providers::recent::{DownloadsProvider, RecentProvider};
@@ -849,15 +852,21 @@ fn win_key_apply(app: &AppHandle, win: &WinKey, want: bool) -> bool {
 fn build_engine(
     p: &Providers,
     power: Box<dyn PowerRunner>,
-    open_config: Opener,
-    open_settings: Opener,
+    openers: Openers,
     ranking: Arc<Ranking>,
     history: Arc<History>,
     pins: Arc<Pins>,
 ) -> Engine {
+    let Openers { config: open_config, settings: open_settings, report: open_report } = openers;
+    let report_for_flick = open_report.clone();
     let providers: Vec<Box<dyn Provider>> = vec![
         // First, so its row tops the empty bar. It has no help line.
         Box::new(p.update.clone()),
+        // After a crash, the offer to report it: right under an update.
+        Box::new(CrashProvider::new(
+            CrashMark { crashed: Box::new(report::crashed), clear: Box::new(report::clear_crash) },
+            open_report,
+        )),
         Box::new(p.answers.clone()),
         Box::new(p.apps.clone()),
         Box::new(WindowsProvider::new(p.windows.clone())),
@@ -885,7 +894,7 @@ fn build_engine(
         Box::new(p.timers.clone()),
         Box::new(p.words.clone()),
         Box::new(PowerProvider::new(power)),
-        Box::new(FlickProvider::new(open_config, open_settings)),
+        Box::new(FlickProvider::new(open_config, open_settings).with_report(Box::new(move || report_for_flick()))),
         Box::new(HistoryProvider::new(history.clone())),
         // Last: it has no help line, so the help list is unchanged.
         Box::new(p.welcome.clone()),
@@ -894,6 +903,22 @@ fn build_engine(
 }
 
 /// Opens the Settings window; builds it off the calling thread.
+/// What Flick's own rows open: the config file, Settings, and its Report page.
+struct Openers {
+    config: Opener,
+    settings: Opener,
+    report: ReportOpener,
+}
+
+/// Opens Settings on the Report page.
+fn report_opener(app: &AppHandle) -> ReportOpener {
+    let app = app.clone();
+    Arc::new(move || {
+        settings_window::open_on_soon(&app, "report");
+        Ok(())
+    })
+}
+
 fn settings_opener(app: &AppHandle) -> Opener {
     let app = app.clone();
     Box::new(move || {
@@ -1118,7 +1143,9 @@ pub fn run() {
             appearance,
             updates::settings_update_status,
             updates::settings_check_now,
-            updates::settings_install_update
+            updates::settings_install_update,
+            report_cmd::report_details,
+            report_cmd::open_report
         ])
         // Result-row icons. Answered on the icon workers, never on this thread.
         .register_asynchronous_uri_scheme_protocol(icon::SCHEME, move |_ctx, request, responder| {
@@ -1158,9 +1185,16 @@ fn save_qr_window(app: AppHandle, notifier: Arc<dyn Notifier>) -> impl Fn(&str) 
 /// hotkey → tray → config watcher. Nothing here may stop startup, and nothing
 /// here scans the disk: every index is built on a background thread.
 fn setup(app: &AppHandle) {
+    let path = config::config_path();
+    // First: the events log and the crash catcher, so even a crash during
+    // the rest of the start is recorded for a report.
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+        report::init(dir);
+        report::install_panic_hook();
+    }
     // Whether folder rows offer "Open in Claude"; looked at again on reload.
     launch::set_claude_app();
-    let path = config::config_path();
     let first_run = !path.exists();
     cloud_roots::shared().refresh_if_due();
     let loaded = config::load(&path, None);
@@ -1227,8 +1261,7 @@ fn setup(app: &AppHandle) {
     let engine = Arc::new(build_engine(
         &providers,
         Box::new(SystemPower),
-        Box::new(launch::open_config),
-        settings_opener(app),
+        Openers { config: Box::new(launch::open_config), settings: settings_opener(app), report: report_opener(app) },
         ranking,
         history.clone(),
         pins,
@@ -1325,6 +1358,7 @@ fn setup(app: &AppHandle) {
     }
 
     emit_config_error(app, join_errors(loaded.error, hotkey_error));
+    report::event(report::Kind::Start, &format!("Flick {} started", app.package_info().version));
 }
 
 /// Start at login, in the background (Task Scheduler and the registry block):
@@ -1564,6 +1598,7 @@ impl PressTarget for AppPress {
 /// starts the installer and ends the process without that event (it runs this
 /// as its `on_before_exit`). Safe to run more than once.
 pub(crate) fn on_exit(app: &AppHandle) {
+    report::event_now(report::Kind::Stop, "Flick quit");
     let state = app.try_state::<AppState>();
     quit_cleanup(state.as_ref().map(|s| s.providers.reminders.as_ref()));
     // Ends the helper, and with it the hook. Stopping waits for the helper
@@ -1782,6 +1817,9 @@ fn join_errors(a: Option<String>, b: Option<String>) -> Option<String> {
 
 /// Stores the error for later shows, then emits it now.
 fn emit_config_error(app: &AppHandle, error: Option<String>) {
+    if let Some(e) = &error {
+        report::event(report::Kind::Error, &format!("config: {e}"));
+    }
     *app.state::<AppState>().config_error.lock().unwrap_or_else(|e| e.into_inner()) = error.clone();
     let _ = app.emit_to(window::LABEL, "config:error", error);
 }
@@ -2069,11 +2107,14 @@ mod tests {
         let engine = Arc::new(build_engine(
             &providers,
             Box::new(RecordingRunner(power.clone())),
-            Box::new(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }),
-            Box::new(|| Ok(())),
+            Openers {
+                config: Box::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                settings: Box::new(|| Ok(())),
+                report: Arc::new(|| Ok(())),
+            },
             ranking.clone(),
             history.clone(),
             Arc::new(Pins::load(dir.path().join("pins.json"))),
@@ -2461,6 +2502,7 @@ mod tests {
                 "lock / sleep / restart / shut down / sign out",
                 "flick config",
                 "settings",
+                "report",
                 "clear history",
                 "help",
                 "Esc",
@@ -2478,7 +2520,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 46);
+        assert_eq!(r.engine.query("Help", None).len(), 47);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));

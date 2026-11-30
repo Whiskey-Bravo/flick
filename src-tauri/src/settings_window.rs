@@ -1,19 +1,36 @@
 //! The Settings window: one instance, built on demand, destroyed when closed.
 
-use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 use crate::settings::WINDOW;
 
 /// Focuses the Settings window, or builds it. Callable from any thread except the
 /// main one while it is blocked waiting (menu handlers hand this to a thread).
 pub fn open(app: &AppHandle) {
+    open_on(app, None);
+}
+
+/// The page for `tab`: `settings.html?tab=<tab>` (tab ids are plain words).
+fn page(tab: Option<&str>) -> String {
+    match tab.filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric())) {
+        Some(t) => format!("settings.html?tab={t}"),
+        None => "settings.html".into(),
+    }
+}
+
+/// As [`open`], on `tab` (an open window is told to switch, through its
+/// unsaved-changes question).
+pub fn open_on(app: &AppHandle, tab: Option<&str>) {
     if let Some(w) = app.get_webview_window(WINDOW) {
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
+        if let Some(tab) = tab {
+            let _ = app.emit_to(WINDOW, "settings:tab", tab);
+        }
         return;
     }
-    let built = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App("settings.html".into()))
+    let built = WebviewWindowBuilder::new(app, WINDOW, WebviewUrl::App(page(tab).into()))
         .title("Flick Settings")
         .inner_size(820.0, 560.0)
         .min_inner_size(800.0, 440.0)
@@ -52,4 +69,23 @@ pub fn open(app: &AppHandle) {
 pub fn open_soon(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || open(&app));
+}
+
+/// [`open_on`] off the calling thread.
+pub fn open_on_soon(app: &AppHandle, tab: &'static str) {
+    let app = app.clone();
+    std::thread::spawn(move || open_on(&app, Some(tab)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::page;
+
+    #[test]
+    fn the_page_carries_only_a_plain_tab() {
+        assert_eq!(page(None), "settings.html");
+        assert_eq!(page(Some("report")), "settings.html?tab=report");
+        assert_eq!(page(Some("")), "settings.html");
+        assert_eq!(page(Some("a&b=c")), "settings.html");
+    }
 }

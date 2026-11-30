@@ -1,0 +1,14 @@
+name: Idea
+description: Something Flick could do, or do better.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: Your idea
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Flick version

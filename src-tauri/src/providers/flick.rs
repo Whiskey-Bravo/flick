@@ -16,14 +16,39 @@ const SETTINGS_ID: &str = "settings";
 const SETTINGS_TITLE: &str = "Flick: settings";
 const SETTINGS_KEYWORDS: [&str; 4] = ["settings", "flick settings", "preferences", "options"];
 
+const REPORT_ID: &str = "report";
+const REPORT_TITLE: &str = "Report a problem or idea";
+const REPORT_KEYWORDS: [&str; 4] = ["report", "bug", "feedback", "report a problem"];
+
 pub struct FlickProvider {
     open: Opener,
     open_settings: Opener,
+    /// Opens Settings on the Report page; without it there is no report row.
+    open_report: Option<Opener>,
 }
 
 impl FlickProvider {
     pub fn new(open: Opener, open_settings: Opener) -> Self {
-        Self { open, open_settings }
+        Self { open, open_settings, open_report: None }
+    }
+
+    /// Adds the `report` row.
+    pub fn with_report(mut self, open_report: Opener) -> Self {
+        self.open_report = Some(open_report);
+        self
+    }
+}
+
+fn report_row(score: u32) -> ResultItem {
+    ResultItem {
+        id: REPORT_ID.into(),
+        provider: "flick",
+        title: REPORT_TITLE.into(),
+        subtitle: "tell Flick's developer what went wrong, or an idea".into(),
+        score,
+        icon: "builtin:report".into(),
+        pinnable: true,
+        ..Default::default()
     }
 }
 
@@ -79,6 +104,13 @@ impl Provider for FlickProvider {
             item.top = SETTINGS_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(text));
             rows.push(item);
         }
+        if self.open_report.is_some() {
+            if let Some(score) = best(text, &REPORT_KEYWORDS) {
+                let mut item = report_row(score);
+                item.top = REPORT_KEYWORDS.iter().any(|k| k.eq_ignore_ascii_case(text));
+                rows.push(item);
+            }
+        }
         rows
     }
 
@@ -86,6 +118,7 @@ impl Provider for FlickProvider {
         match id {
             ID => Some(row(0)),
             SETTINGS_ID => Some(settings_row(0)),
+            REPORT_ID if self.open_report.is_some() => Some(report_row(0)),
             _ => None,
         }
     }
@@ -95,13 +128,17 @@ impl Provider for FlickProvider {
         match id {
             ID => (self.open)()?,
             SETTINGS_ID => (self.open_settings)()?,
+            REPORT_ID => match &self.open_report {
+                Some(open) => open()?,
+                None => return Err("unknown item".into()),
+            },
             _ => return Err("unknown item".into()),
         }
         Ok(Outcome::Hide)
     }
 
     fn help(&self) -> Vec<HelpLine> {
-        vec![
+        let mut lines = vec![
             HelpLine {
                 example: "flick config".into(),
                 about: "open the config file to change the hotkey, file folders and shortcuts".into(),
@@ -112,7 +149,15 @@ impl Provider for FlickProvider {
                 about: "change the hotkey, folders, shortcuts and more".into(),
                 fill: "settings".into(),
             },
-        ]
+        ];
+        if self.open_report.is_some() {
+            lines.push(HelpLine {
+                example: "report".into(),
+                about: "report a problem or suggest an idea".into(),
+                fill: "report".into(),
+            });
+        }
+        lines
     }
 }
 
@@ -236,5 +281,26 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn report_words_open_the_report_page() {
+        let opened = Arc::new(AtomicUsize::new(0));
+        let o = opened.clone();
+        let p = FlickProvider::new(Box::new(|| Ok(())), Box::new(|| Ok(()))).with_report(Box::new(move || {
+            o.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
+        for word in ["report", "bug", "feedback"] {
+            let rows = p.query(&Query { text: word.into(), scope: None });
+            let row = rows.iter().find(|r| r.id == REPORT_ID).unwrap_or_else(|| panic!("{word}"));
+            assert!(row.top, "{word}: first");
+        }
+        assert_eq!(p.activate(REPORT_ID, Modifier::None), Ok(Outcome::Hide));
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+        // Without the opener (tests elsewhere) there is no report row.
+        let bare = FlickProvider::new(Box::new(|| Ok(())), Box::new(|| Ok(())));
+        assert!(bare.query(&Query { text: "report".into(), scope: None }).iter().all(|r| r.id != REPORT_ID));
+        assert!(bare.activate(REPORT_ID, Modifier::None).is_err());
     }
 }
