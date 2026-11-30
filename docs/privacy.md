@@ -29,4 +29,6 @@ None of `tr`, `def`, timers and reminders, devices (`connect`, `disconnect`, `wi
 
 Never saved: answers, WSL commands (text after `>`), the text you give a shortcut or type into its list, `help`, and power actions.
 
+Flick keeps an events log in `%APPDATA%\Flick\events.log`: the last 500 events such as Flick starting and quitting, errors, crashes, updates, which kind of result was opened (for example `apps: open`, never which app) and slow searches. It never holds what you type, your clipboard, window titles or file contents, and your user folder and OneDrive folders are written as `%USERPROFILE%` and `%OneDrive%`. Error messages are kept as Flick showed them, so one can name a file. The log is only read when you open the Report page (`report` in the bar, "Report a problem…" in the tray, or the offer after a crash). Your last 20 searches are kept in memory only, never on disk, and go into a report only if you tick "Include my last 20 searches". Nothing is sent until you press "Open on GitHub": that opens a public issue on Flick's GitHub page in your browser, filled in, and copies the report to your clipboard; you can remove any event or search line before that, and you still submit the issue yourself on GitHub.
+
 To switch it off, set `history = false` in the config: Flick stops recording and deletes `history.json`. `clear history` empties it at any time.
