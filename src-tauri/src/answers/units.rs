@@ -86,12 +86,24 @@ static UNITS: &[Unit] = &[
     // volume
     u("milliliter", "ml", Volume, &["ml", "milliliter", "milliliters", "millilitre", "millilitres"], 0.001),
     u("liter", "l", Volume, &["l", "liter", "liters", "litre", "litres"], 1.0),
+    u("centiliter", "cl", Volume, &["cl", "centiliter", "centiliters", "centilitre", "centilitres"], 0.01),
+    u("deciliter", "dl", Volume, &["dl", "deciliter", "deciliters", "decilitre", "decilitres"], 0.1),
+    u("hectoliter", "hl", Volume, &["hl", "hectoliter", "hectoliters", "hectolitre", "hectolitres"], 100.0),
+    u("cubic millimeter", "mm³", Volume, &["mm3", "mm³", "cubic millimeter", "cubic millimeters", "cubic millimetre", "cubic millimetres"], 1e-6),
+    u("cubic centimeter", "cm³", Volume, &["cm3", "cm³", "ccm", "cc", "cubic centimeter", "cubic centimeters", "cubic centimetre", "cubic centimetres"], 0.001),
+    u("cubic decimeter", "dm³", Volume, &["dm3", "dm³", "cubic decimeter", "cubic decimeters", "cubic decimetre", "cubic decimetres"], 1.0),
+    u("cubic meter", "m³", Volume, &["m3", "m³", "cbm", "cubic meter", "cubic meters", "cubic metre", "cubic metres"], 1000.0),
+    u("cubic inch", "in³", Volume, &["in3", "in³", "cu in", "cubic inch", "cubic inches"], 0.016387064),
+    u("cubic foot", "ft³", Volume, &["ft3", "ft³", "cu ft", "cubic foot", "cubic feet"], 28.316846592),
     u("gallon", "gal", Volume, &["gal", "gallon", "gallons"], 3.785411784),
     u("quart", "qt", Volume, &["qt", "quart", "quarts"], 0.946352946),
     u("pint", "pt", Volume, &["pt", "pint", "pints"], 0.473176473),
     u("cup", "cup", Volume, &["cup", "cups"], 0.2365882365),
     u("fluid ounce", "fl oz", Volume, &["fl oz", "floz", "fluid ounce", "fluid ounces"], 0.0295735295625),
     // area
+    u("square millimeter", "mm²", Area, &["mm2", "mm²", "square millimeter", "square millimeters", "square millimetre", "square millimetres"], 1e-6),
+    u("square centimeter", "cm²", Area, &["cm2", "cm²", "square centimeter", "square centimeters", "square centimetre", "square centimetres"], 1e-4),
+    u("square inch", "in²", Area, &["in2", "in²", "sq in", "square inch", "square inches"], 0.00064516),
     u("square meter", "m²", Area, &["m2", "m²", "sqm", "square meter", "square meters", "square metre", "square metres"], 1.0),
     u("square kilometer", "km²", Area, &["km2", "km²", "sqkm", "square kilometer", "square kilometers", "square kilometre", "square kilometres"], 1e6),
     u("hectare", "ha", Area, &["ha", "hectare", "hectares"], 1e4),
@@ -276,6 +288,35 @@ mod tests {
         assert_eq!(ans("5 in cm"), None); // `in` is the separator: no source unit
         assert_eq!(ans("5 km in km"), Some(5.0));
         assert_eq!(ans(&format!("{} km in mm", "9".repeat(320))), None);
+    }
+
+    #[test]
+    fn cubic_and_metric_volumes() {
+        let near = |s: &str, want: f64| {
+            let got = ans(s).unwrap_or_else(|| panic!("{s}: no answer"));
+            assert!((got - want).abs() < 1e-9 * want.abs().max(1.0), "{s}: {got} not {want}");
+        };
+        near("1000 cm³ to l", 1.0);
+        near("1000 cm3 in l", 1.0);
+        near("500 ccm in l", 0.5);
+        near("250 cc in ml", 250.0);
+        near("1 m³ in l", 1000.0);
+        near("2 m3 to cm3", 2_000_000.0);
+        near("1 dm³ in l", 1.0);
+        near("1000 mm³ in ml", 1.0);
+        near("1 l in cm³", 1000.0);
+        near("5 dl in ml", 500.0);
+        near("33 cl in l", 0.33);
+        near("1 hl in l", 100.0);
+        near("1 ft³ in l", 28.316846592);
+        near("1 in3 in cm3", 16.387064);
+        near("5cm³ in ml", 5.0);
+        // Square units next to the cubic ones.
+        near("10000 cm² in m²", 1.0);
+        near("100 mm2 in cm2", 1.0);
+        near("1 in² in cm²", 6.4516);
+        // Different kinds still don't mix.
+        assert_eq!(ans("1 m³ in m²"), None);
     }
 
     #[test]
