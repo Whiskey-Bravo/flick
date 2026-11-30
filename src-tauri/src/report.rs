@@ -74,7 +74,7 @@ pub fn init(dir: &Path) {
             append_line(&writer_path, &line);
             written += 1;
             // Trim now and then, so a long session can't grow the file.
-            if written % KEEP == 0 {
+            if written.is_multiple_of(KEEP) {
                 trim_file(&writer_path, KEEP);
             }
         }

@@ -96,6 +96,7 @@ use providers::answers::{AnswersConfig, AnswersProvider, DUCKDUCKGO};
 use providers::apps::AppsProvider;
 use providers::clips::ClipsProvider;
 use providers::files::FilesProvider;
+use providers::crash::{CrashMark, CrashProvider, ReportOpener};
 use providers::flick::{FlickProvider, Opener};
 use providers::path::PathProvider;
 use providers::recent::{DownloadsProvider, RecentProvider};
@@ -851,15 +852,21 @@ fn win_key_apply(app: &AppHandle, win: &WinKey, want: bool) -> bool {
 fn build_engine(
     p: &Providers,
     power: Box<dyn PowerRunner>,
-    open_config: Opener,
-    open_settings: Opener,
+    openers: Openers,
     ranking: Arc<Ranking>,
     history: Arc<History>,
     pins: Arc<Pins>,
 ) -> Engine {
+    let Openers { config: open_config, settings: open_settings, report: open_report } = openers;
+    let report_for_flick = open_report.clone();
     let providers: Vec<Box<dyn Provider>> = vec![
         // First, so its row tops the empty bar. It has no help line.
         Box::new(p.update.clone()),
+        // After a crash, the offer to report it: right under an update.
+        Box::new(CrashProvider::new(
+            CrashMark { crashed: Box::new(report::crashed), clear: Box::new(report::clear_crash) },
+            open_report,
+        )),
         Box::new(p.answers.clone()),
         Box::new(p.apps.clone()),
         Box::new(WindowsProvider::new(p.windows.clone())),
@@ -887,7 +894,7 @@ fn build_engine(
         Box::new(p.timers.clone()),
         Box::new(p.words.clone()),
         Box::new(PowerProvider::new(power)),
-        Box::new(FlickProvider::new(open_config, open_settings)),
+        Box::new(FlickProvider::new(open_config, open_settings).with_report(Box::new(move || report_for_flick()))),
         Box::new(HistoryProvider::new(history.clone())),
         // Last: it has no help line, so the help list is unchanged.
         Box::new(p.welcome.clone()),
@@ -896,6 +903,22 @@ fn build_engine(
 }
 
 /// Opens the Settings window; builds it off the calling thread.
+/// What Flick's own rows open: the config file, Settings, and its Report page.
+struct Openers {
+    config: Opener,
+    settings: Opener,
+    report: ReportOpener,
+}
+
+/// Opens Settings on the Report page.
+fn report_opener(app: &AppHandle) -> ReportOpener {
+    let app = app.clone();
+    Arc::new(move || {
+        settings_window::open_on_soon(&app, "report");
+        Ok(())
+    })
+}
+
 fn settings_opener(app: &AppHandle) -> Opener {
     let app = app.clone();
     Box::new(move || {
@@ -1238,8 +1261,7 @@ fn setup(app: &AppHandle) {
     let engine = Arc::new(build_engine(
         &providers,
         Box::new(SystemPower),
-        Box::new(launch::open_config),
-        settings_opener(app),
+        Openers { config: Box::new(launch::open_config), settings: settings_opener(app), report: report_opener(app) },
         ranking,
         history.clone(),
         pins,
@@ -2085,11 +2107,14 @@ mod tests {
         let engine = Arc::new(build_engine(
             &providers,
             Box::new(RecordingRunner(power.clone())),
-            Box::new(move || {
-                counter.fetch_add(1, Ordering::SeqCst);
-                Ok(())
-            }),
-            Box::new(|| Ok(())),
+            Openers {
+                config: Box::new(move || {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }),
+                settings: Box::new(|| Ok(())),
+                report: Arc::new(|| Ok(())),
+            },
             ranking.clone(),
             history.clone(),
             Arc::new(Pins::load(dir.path().join("pins.json"))),
@@ -2477,6 +2502,7 @@ mod tests {
                 "lock / sleep / restart / shut down / sign out",
                 "flick config",
                 "settings",
+                "report",
                 "clear history",
                 "help",
                 "Esc",
@@ -2494,7 +2520,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 46);
+        assert_eq!(r.engine.query("Help", None).len(), 47);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));

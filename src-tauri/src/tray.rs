@@ -36,6 +36,7 @@ pub fn build(
 ) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Open", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?;
+    let report = MenuItem::with_id(app, "report", "Report a problem…", true, None::<&str>)?;
     let edit = MenuItem::with_id(app, "edit_config", "Edit config", true, None::<&str>)?;
     let reload = MenuItem::with_id(app, "reload", "Reload", true, None::<&str>)?;
     // Task Scheduler and the registry block, so the real state is read in the
@@ -46,7 +47,7 @@ pub fn build(
     app.manage(LoginItem(login.clone()));
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
-    let menu = Menu::with_items(app, &[&open, &settings, &edit, &reload, &login, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &settings, &edit, &reload, &login, &report, &separator, &quit])?;
 
     app.manage(UpdateItem { menu: menu.clone(), item: Mutex::new(None), wanted: Mutex::new(None) });
 
@@ -72,6 +73,7 @@ pub fn build(
         .on_menu_event(move |app, event| match event.id().as_ref() {
             "open" => window::show(app),
             "settings" => settings_window::open_soon(app),
+            "report" => settings_window::open_on_soon(app, "report"),
             "edit_config" => {
                 // ShellExecute can block (it waits for the shell); keep it off the main thread.
                 std::thread::spawn(|| {
