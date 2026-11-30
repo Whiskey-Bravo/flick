@@ -38,6 +38,7 @@ mod quote;
 mod ranking;
 mod refresh;
 mod reminders;
+mod report;
 mod settings;
 mod settings_window;
 mod shell_menu;
