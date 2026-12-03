@@ -3,18 +3,20 @@
 //!
 //! The hook thread installs `WH_KEYBOARD_LL`, turns each event into an [`Ev`]
 //! and asks [`Press`] (winkey_logic.rs) what to do. The callback never blocks:
-//! everything slow (installing or removing the mouse hook, opening Flick) is
+//! everything slow (opening Flick) is
 //! posted to the thread's own message loop and done after the callback returns;
 //! opening Flick is handed on again to a worker thread, so the hook thread only
 //! ever runs the loop and the callbacks.
 //! A Win-down Flick may take is held back from Windows (swallowed). If another
-//! key, click or wheel follows, the hook sends the Win-down (tagged as
+//! key follows, the hook sends the Win-down (tagged as
 //! Flick's own) from inside that event's callback, which Windows handles
 //! before the event itself, so the combination works as usual. If Win comes
 //! up alone, its up is swallowed too: Windows never saw the press, so Start
 //! can't open, and Flick opens. Nothing is ever left down: the only key held
 //! back is a Win-down Windows hasn't seen. (Masking a lone press with a dummy
-//! key instead left Start opening now and then on Windows 11.)
+//! key instead left Start opening now and then on Windows 11.) The mouse is
+//! not watched: Windows opens Start at Win-up even after a click, so a click
+//! during the press can't be handed to Windows without opening Start.
 //!
 //! The watchdog's signal is keyboard-only raw input (`RIDEV_INPUTSINK` on a
 //! message-only window on the hook thread): raw input keeps arriving after
@@ -43,9 +45,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     KillTimer, PeekMessageW, PostThreadMessageW, RegisterClassW, SetTimer, SetWindowsHookExW,
     TranslateMessage, UnhookWindowsHookEx, HC_ACTION, HHOOK, HWND_MESSAGE, KBDLLHOOKSTRUCT,
-    LLKHF_INJECTED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-    WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_TIMER, WM_XBUTTONDOWN, WNDCLASSW,
+    LLKHF_INJECTED, LLKHF_UP, MSG, PM_NOREMOVE, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_INPUT, WM_QUIT, WM_TIMER, WNDCLASSW,
 };
 
 use crate::controls::key_input;
@@ -57,9 +58,6 @@ pub const FLICK_TAG: usize = crate::controls::FLICK_INPUT_TAG;
 const VK_LWIN: u32 = 0x5B;
 const VK_RWIN: u32 = 0x5C;
 
-/// Thread message: install (wParam 1) or remove (0) the mouse hook. lParam is
-/// the press generation it was posted for; older ones are ignored.
-const MSG_MOUSE: u32 = WM_APP + 1;
 /// Thread message: a lone press was taken; wake the `on_lone` worker.
 const MSG_LONE: u32 = WM_APP + 2;
 
@@ -176,9 +174,6 @@ impl Drop for WinKeyHook {
 /// thread, so plain thread-locals do; the callback only `try_borrow`s.
 struct Hooked {
     press: Press,
-    /// Bumped whenever the keyboard hook is (re)installed, so mouse-hook
-    /// messages posted for an older press are ignored.
-    generation: usize,
     /// The Win key whose down is held back from Windows, if any, and
     /// `GetTickCount64` at its last event (the down or an auto-repeat).
     held: Option<(u16, u64)>,
@@ -191,7 +186,7 @@ type MayTake = Box<dyn Fn() -> bool + Send + Sync>;
 
 thread_local! {
     static MAY_TAKE: OnceCell<MayTake> = const { OnceCell::new() };
-    static HOOKED: RefCell<Hooked> = RefCell::new(Hooked { press: Press::new(), generation: 0, held: None, last_down: None });
+    static HOOKED: RefCell<Hooked> = RefCell::new(Hooked { press: Press::new(), held: None, last_down: None });
     /// `GetTickCount64` at the keyboard hook's last event, for the watchdog.
     static LAST_EVENT_MS: Cell<u64> = const { Cell::new(0) };
     /// `GetTickCount64` at the last raw keyboard input (`WM_INPUT`); 0 if none.
@@ -217,9 +212,9 @@ fn run(
     MAY_TAKE.with(|c| {
         let _ = c.set(may_take);
     });
-    let mut keyboard = match install(true).or_else(|_| {
+    let mut keyboard = match install().or_else(|_| {
         std::thread::sleep(Duration::from_millis(RETRY_MS as u64));
-        install(true)
+        install()
     }) {
         Ok(hook) => hook,
         Err(()) => {
@@ -233,7 +228,6 @@ fn run(
     // Without it the watchdog has no signal and never reinstalls.
     let raw_window = raw_keyboard_window();
 
-    let mut mouse: Option<HHOOK> = None;
     let mut watchdog = Watchdog::new();
     let mut failures = 0u32;
     // What `health` was last told; it hears changes only.
@@ -264,12 +258,6 @@ fn run(
             continue;
         }
         match msg.message {
-            MSG_MOUSE => {
-                let current = HOOKED.with(|h| h.borrow().generation);
-                if msg.lParam.0 as usize == current {
-                    set_mouse(&mut mouse, msg.wParam.0 != 0);
-                }
-            }
             MSG_LONE => {
                 let _ = lone.send(());
             }
@@ -294,7 +282,7 @@ fn run(
                     false
                 };
                 if attempt {
-                    if reinstall(&mut keyboard, &mut mouse) {
+                    if reinstall(&mut keyboard) {
                         failures = 0;
                         tell(true);
                     } else {
@@ -321,7 +309,6 @@ fn run(
             let _ = KillTimer(None, retry_timer);
         }
     }
-    set_mouse(&mut mouse, false);
     // SAFETY: a hook this thread installed.
     let _ = unsafe { UnhookWindowsHookEx(keyboard) };
     if let Some(hwnd) = raw_window {
@@ -397,50 +384,27 @@ unsafe extern "system" fn raw_proc(hwnd: HWND, message: u32, wparam: WPARAM, lpa
     unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
 }
 
-/// Installs the keyboard (`true`) or mouse (`false`) low-level hook.
-fn install(keyboard: bool) -> Result<HHOOK, ()> {
-    // SAFETY: the hook procedures are `extern "system"` functions of this
+/// Installs the low-level keyboard hook.
+fn install() -> Result<HHOOK, ()> {
+    // SAFETY: the hook procedure is an `extern "system"` function of this
     // module, valid for the life of the process.
-    unsafe {
-        if keyboard {
-            SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance()), 0)
-        } else {
-            SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance()), 0)
-        }
-    }
-    .map_err(|_| ())
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance()), 0) }.map_err(|_| ())
 }
 
-/// Swaps in a fresh keyboard hook; on success the press starts over and the
-/// mouse hook comes out. On failure the old hook stays.
-fn reinstall(keyboard: &mut HHOOK, mouse: &mut Option<HHOOK>) -> bool {
-    let Ok(new) = install(true) else { return false };
+/// Swaps in a fresh keyboard hook; on success the press starts over. On
+/// failure the old hook stays.
+fn reinstall(keyboard: &mut HHOOK) -> bool {
+    let Ok(new) = install() else { return false };
     // SAFETY: the old hook this thread installed.
     let _ = unsafe { UnhookWindowsHookEx(*keyboard) };
     *keyboard = new;
     HOOKED.with(|h| {
         let mut h = h.borrow_mut();
         h.press = Press::new();
-        h.generation = h.generation.wrapping_add(1);
         h.held = None;
     });
-    set_mouse(mouse, false);
     LAST_EVENT_MS.with(|t| t.set(now_ms()));
     true
-}
-
-/// Puts the mouse hook in or takes it out. Only ever called from the loop.
-fn set_mouse(mouse: &mut Option<HHOOK>, want: bool) {
-    match (mouse.is_some(), want) {
-        (false, true) => *mouse = install(false).ok(),
-        (true, false) => {
-            if let Some(hook) = mouse.take() {
-                // SAFETY: a hook this thread installed.
-                let _ = unsafe { UnhookWindowsHookEx(hook) };
-            }
-        }
-        _ => {}
-    }
 }
 
 /// This module's HINSTANCE (the linker's `__ImageBase`).
@@ -459,19 +423,6 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         if on_key(k) {
             return LRESULT(1);
-        }
-    }
-    // SAFETY: passing the event on unchanged.
-    unsafe { CallNextHookEx(None, code, wparam, lparam) }
-}
-
-unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code == HC_ACTION as i32 {
-        // SAFETY: for HC_ACTION, lparam points at an MSLLHOOKSTRUCT.
-        let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if let Some(ev) = mouse_event(wparam.0 as u32, m.dwExtraInfo) {
-            // Never swallowed: a mouse event at most replays the held Win first.
-            let _ = feed(ev, false, 0);
         }
     }
     // SAFETY: passing the event on unchanged.
@@ -517,13 +468,13 @@ fn on_key(k: &KBDLLHOOKSTRUCT) -> bool {
 fn feed(ev: Ev, late: bool, vk: u16) -> bool {
     // Busy only if a callback re-entered while the loop held it: let it pass.
     let now = now_ms();
-    let Some((verdict, generation, step, replay)) = HOOKED.with(|h| {
+    let Some((step, replay)) = HOOKED.with(|h| {
         h.try_borrow_mut().ok().map(|mut h| {
             drop_stale(&mut h, now);
             let verdict = h.press.on(ev);
             let held = h.held.is_some();
             let take = match ev {
-                Ev::WinDown { .. } => verdict == Verdict::ArmMouse && may_take(),
+                Ev::WinDown { .. } => verdict == Verdict::Arm && may_take(),
                 Ev::WinUp => held && verdict == Verdict::Lone && may_take(),
                 _ => false,
             };
@@ -536,16 +487,11 @@ fn feed(ev: Ev, late: bool, vk: u16) -> bool {
                 Step::ReplayWin | Step::Open | Step::Drop => h.held = None,
                 Step::Pass => {}
             }
-            (verdict, h.generation, step, replay)
+            (step, replay)
         })
     }) else {
         return false;
     };
-    match verdict {
-        Verdict::Pass => {}
-        Verdict::ArmMouse => post(MSG_MOUSE, 1, generation),
-        Verdict::DisarmMouse | Verdict::Lone => post(MSG_MOUSE, 0, generation),
-    }
     match step {
         Step::Pass => false,
         Step::Hold | Step::Swallow | Step::Drop => true,
@@ -578,7 +524,6 @@ fn drop_stale(h: &mut Hooked, now: u64) {
 fn reset_hold(h: &mut Hooked) {
     h.held = None;
     h.press = Press::new();
-    post(MSG_MOUSE, 0, h.generation);
 }
 
 /// Forgets the held-back Win without replaying it.
@@ -659,20 +604,6 @@ fn key_event(vk: u32, up: bool, injected: bool, extra: usize, held: Held) -> Opt
     }
 }
 
-/// The event for one mouse message: button downs and wheels only.
-fn mouse_event(message: u32, extra: usize) -> Option<Ev> {
-    if extra == FLICK_TAG {
-        return None;
-    }
-    match message {
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-            Some(Ev::MouseDown { flick: false })
-        }
-        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => Some(Ev::Wheel { flick: false }),
-        _ => None,
-    }
-}
-
 fn key_down(vk: u16) -> bool {
     // SAFETY: a plain key-state read.
     unsafe { GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0 }
@@ -726,21 +657,6 @@ mod tests {
         let other = Held { other_win: true, ..Held::default() };
         assert_eq!(key_event(VK_RWIN, false, false, 0, other), Some(Ev::OtherWinDown));
         assert_eq!(key_event(VK_LWIN, false, true, 0, other), Some(Ev::OtherWinDown));
-    }
-
-    #[test]
-    fn mouse_events_are_button_downs_and_wheels() {
-        for m in [WM_LBUTTONDOWN, WM_RBUTTONDOWN, WM_MBUTTONDOWN, WM_XBUTTONDOWN] {
-            assert_eq!(mouse_event(m, 0), Some(Ev::MouseDown { flick: false }));
-            assert_eq!(mouse_event(m, FLICK_TAG), None);
-        }
-        for m in [WM_MOUSEWHEEL, WM_MOUSEHWHEEL] {
-            assert_eq!(mouse_event(m, 0), Some(Ev::Wheel { flick: false }));
-        }
-        // Moves and button-ups.
-        for m in [0x200, 0x202, 0x205, 0x208, 0x20C] {
-            assert_eq!(mouse_event(m, 0), None, "{m:#x}");
-        }
     }
 
     #[test]

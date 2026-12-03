@@ -6,9 +6,9 @@
 //! tracking only spans one press, from Win down to Win up.
 
 /// Keys already down when Win went down, read from Windows
-/// (`GetAsyncKeyState`) by the caller. `Default` is "nothing held". A mouse
-/// button held from before doesn't count: Win tapped mid-click or mid-drag
-/// still opens Flick; only a click during the press makes a combination.
+/// (`GetAsyncKeyState`) by the caller. `Default` is "nothing held". The
+/// mouse never counts, held or clicked during the press: Windows opens Start
+/// at Win-up even after a click, so Win with a click opens Flick.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Held {
     pub ctrl: bool,
@@ -38,8 +38,6 @@ pub enum Ev {
     WinUp,
     /// Any other key went down.
     KeyDown { flick: bool },
-    MouseDown { flick: bool },
-    Wheel { flick: bool },
     /// The other Win key went down while this one is held.
     OtherWinDown,
 }
@@ -48,12 +46,10 @@ pub enum Ev {
 pub enum Verdict {
     /// Let the event through; nothing else to do.
     Pass,
-    /// Let it through and install the mouse hook.
-    ArmMouse,
-    /// Let it through and remove the mouse hook.
-    DisarmMouse,
-    /// The press (this Win-up) was lone. The caller decides whether to take it
-    /// and removes the mouse hook.
+    /// This Win-down started a press that may be lone: the caller may hold
+    /// it back from Windows.
+    Arm,
+    /// The press (this Win-up) was lone. The caller decides whether to take it.
     Lone,
 }
 
@@ -71,23 +67,20 @@ enum State {
 #[derive(Debug)]
 pub struct Press {
     state: State,
-    /// Whether the caller has the mouse hook in (as far as our verdicts said).
-    mouse_hooked: bool,
 }
 
 impl Press {
     pub fn new() -> Press {
-        Press { state: State::Idle, mouse_hooked: false }
+        Press { state: State::Idle }
     }
 
     /// Feed one event.
     pub fn on(&mut self, ev: Ev) -> Verdict {
+        let was = self.state;
         match ev {
             Ev::WinUp => {
-                let was = self.state;
                 self.state = State::Idle;
                 if was == State::Armed {
-                    self.mouse_hooked = false;
                     return Verdict::Lone;
                 }
             }
@@ -102,30 +95,23 @@ impl Press {
                     self.state = State::Armed;
                 }
             }
-            Ev::KeyDown { flick } | Ev::MouseDown { flick } | Ev::Wheel { flick } => {
+            Ev::KeyDown { flick } => {
                 if !flick {
                     self.spoil();
                 }
             }
             Ev::OtherWinDown => self.spoil(),
         }
-        self.sync_mouse()
+        if self.state == State::Armed && was != State::Armed {
+            Verdict::Arm
+        } else {
+            Verdict::Pass
+        }
     }
 
     fn spoil(&mut self) {
         if self.state == State::Armed {
             self.state = State::Spoiled;
-        }
-    }
-
-    /// The mouse hook is wanted exactly while a press is armed.
-    fn sync_mouse(&mut self) -> Verdict {
-        let want = self.state == State::Armed;
-        let had = std::mem::replace(&mut self.mouse_hooked, want);
-        match (had, want) {
-            (false, true) => Verdict::ArmMouse,
-            (true, false) => Verdict::DisarmMouse,
-            _ => Verdict::Pass,
         }
     }
 }
@@ -196,7 +182,7 @@ pub fn step(held: bool, ev: Ev, verdict: Verdict, take: bool, late: bool) -> Ste
     match ev {
         Ev::WinDown { physical: true, .. } if held => Step::Swallow,
         Ev::WinDown { physical: true, .. } => {
-            if verdict == Verdict::ArmMouse && take && !late {
+            if verdict == Verdict::Arm && take && !late {
                 Step::Hold
             } else {
                 Step::Pass
@@ -210,11 +196,9 @@ pub fn step(held: bool, ev: Ev, verdict: Verdict, take: bool, late: bool) -> Ste
             }
         }
         Ev::WinUp => Step::Pass,
-        Ev::KeyDown { flick: true } | Ev::MouseDown { flick: true } | Ev::Wheel { flick: true } => Step::Pass,
+        Ev::KeyDown { flick: true } => Step::Pass,
         Ev::WinDown { physical: false, .. }
         | Ev::KeyDown { flick: false }
-        | Ev::MouseDown { flick: false }
-        | Ev::Wheel { flick: false }
         | Ev::OtherWinDown => {
             if held {
                 Step::ReplayWin
@@ -289,21 +273,21 @@ mod tests {
 
     fn armed() -> Press {
         let mut p = Press::new();
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(down()), Verdict::Arm);
         p
     }
 
     #[test]
     fn lone_left_or_right_win_is_lone() {
         let mut p = Press::new();
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(down()), Verdict::Arm);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
     }
 
     #[test]
     fn win_combination_passes() {
         let mut p = armed();
-        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::Pass);
         assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
     }
@@ -327,33 +311,23 @@ mod tests {
     }
 
     #[test]
-    fn click_or_wheel_spoils() {
+    fn key_then_auto_repeat_stays_spoiled() {
+        // Win keeps auto-repeating after the second key; the repeats must not re-arm.
         let mut p = armed();
-        assert_eq!(p.on(Ev::MouseDown { flick: false }), Verdict::DisarmMouse);
-        assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
-
-        let mut p = armed();
-        assert_eq!(p.on(Ev::Wheel { flick: false }), Verdict::DisarmMouse);
-        assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
-    }
-
-    #[test]
-    fn click_then_auto_repeat_stays_spoiled() {
-        // Win keeps auto-repeating through a click; the repeats must not re-arm.
-        let mut p = armed();
-        assert_eq!(p.on(Ev::MouseDown { flick: false }), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::Pass);
         assert_eq!(p.on(repeat()), Verdict::Pass);
         assert_eq!(p.on(repeat()), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
     }
 
     #[test]
-    fn a_button_held_from_before_does_not_count() {
-        // Win tapped while the left button is held (mid-click or mid-drag):
-        // still a lone press, so Flick opens and Start stays shut. Only a
-        // click during the press makes it a combination.
+    fn the_mouse_never_counts() {
+        // Win tapped mid-click, mid-drag or with clicks during the press: the
+        // mouse is not an event at all, so the press stays lone and Flick
+        // opens. (Handing it to Windows would open Start: a click doesn't
+        // cancel Start the way a key does.)
         let mut p = Press::new();
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(down()), Verdict::Arm);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
     }
 
@@ -361,15 +335,13 @@ mod tests {
     fn flick_injections_are_ignored() {
         let mut p = armed();
         assert_eq!(p.on(Ev::KeyDown { flick: true }), Verdict::Pass);
-        assert_eq!(p.on(Ev::MouseDown { flick: true }), Verdict::Pass);
-        assert_eq!(p.on(Ev::Wheel { flick: true }), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
     }
 
     #[test]
     fn other_programs_injections_spoil() {
         let mut p = armed();
-        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
     }
 
@@ -381,7 +353,7 @@ mod tests {
 
         // An injected Win down during an armed press spoils it.
         let mut p = armed();
-        assert_eq!(p.on(Ev::WinDown { physical: false, held: none() }), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::WinDown { physical: false, held: none() }), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
     }
 
@@ -396,7 +368,7 @@ mod tests {
     #[test]
     fn both_win_keys_spoil() {
         let mut p = armed();
-        assert_eq!(p.on(Ev::OtherWinDown), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::OtherWinDown), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
     }
 
@@ -404,26 +376,26 @@ mod tests {
     fn stale_modifiers_never_wedge() {
         // Win+L: the key-up of Win goes to the lock screen and is never seen.
         let mut p = armed();
-        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::DisarmMouse);
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(Ev::KeyDown { flick: false }), Verdict::Pass);
+        assert_eq!(p.on(down()), Verdict::Arm);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
 
         // A missed Win-up of a press that was a combination from the start.
         let mut p = Press::new();
         let held = Held { ctrl: true, alt: true, ..none() };
         assert_eq!(p.on(Ev::WinDown { physical: true, held }), Verdict::Pass);
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(down()), Verdict::Arm);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
 
-        // A missed Win-up of a clean press: the new press arms without a second install.
+        // A missed Win-up of a clean press: the new press stays armed.
         let mut p = armed();
         assert_eq!(p.on(down()), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
 
-        // A missed Win-up of a clean press, then a combination: the hook comes out.
+        // A missed Win-up of a clean press, then a combination.
         let mut p = armed();
         let held = Held { shift: true, ..none() };
-        assert_eq!(p.on(Ev::WinDown { physical: true, held }), Verdict::DisarmMouse);
+        assert_eq!(p.on(Ev::WinDown { physical: true, held }), Verdict::Pass);
         assert_eq!(p.on(Ev::WinUp), Verdict::Pass);
 
         // Win-up with nothing armed.
@@ -444,13 +416,11 @@ mod tests {
         let mut p = Press::new();
         for ev in [
             Ev::KeyDown { flick: false },
-            Ev::MouseDown { flick: false },
-            Ev::Wheel { flick: false },
             Ev::OtherWinDown,
         ] {
             assert_eq!(p.on(ev), Verdict::Pass);
         }
-        assert_eq!(p.on(down()), Verdict::ArmMouse);
+        assert_eq!(p.on(down()), Verdict::Arm);
         assert_eq!(p.on(Ev::WinUp), Verdict::Lone);
     }
 
@@ -500,12 +470,10 @@ mod tests {
     fn a_combination_replays_win_before_the_second_key() {
         for ev in [
             Ev::KeyDown { flick: false },
-            Ev::MouseDown { flick: false },
-            Ev::Wheel { flick: false },
             Ev::OtherWinDown,
             Ev::WinDown { physical: false, held: Held::default() },
         ] {
-            assert_eq!(step(true, ev, Verdict::DisarmMouse, true, false), Step::ReplayWin, "{ev:?}");
+            assert_eq!(step(true, ev, Verdict::Pass, true, false), Step::ReplayWin, "{ev:?}");
             // Once replayed, nothing is held: the rest passes, Win-up too.
             assert_eq!(step(false, ev, Verdict::Pass, true, false), Step::Pass, "{ev:?}");
         }
@@ -514,16 +482,14 @@ mod tests {
 
     #[test]
     fn flicks_own_input_never_replays() {
-        for ev in [Ev::KeyDown { flick: true }, Ev::MouseDown { flick: true }, Ev::Wheel { flick: true }] {
-            assert_eq!(step(true, ev, Verdict::Pass, true, false), Step::Pass, "{ev:?}");
-        }
+        assert_eq!(step(true, Ev::KeyDown { flick: true }, Verdict::Pass, true, false), Step::Pass);
     }
 
     #[test]
     fn a_press_flick_may_not_take_is_left_to_windows() {
         let down = Ev::WinDown { physical: true, held: Held::default() };
-        assert_eq!(step(false, down, Verdict::ArmMouse, false, false), Step::Pass, "not taken");
-        assert_eq!(step(false, down, Verdict::ArmMouse, true, true), Step::Pass, "late");
+        assert_eq!(step(false, down, Verdict::Arm, false, false), Step::Pass, "not taken");
+        assert_eq!(step(false, down, Verdict::Arm, true, true), Step::Pass, "late");
         assert_eq!(step(false, down, Verdict::Pass, true, false), Step::Pass, "combination from the start");
         assert_eq!(step(false, Ev::WinUp, Verdict::Lone, true, false), Step::Pass, "Start opens");
     }
@@ -556,7 +522,7 @@ mod tests {
 
     #[test]
     fn a_held_press_that_isnt_lone_is_dropped() {
-        // A mouse button held at Win-up: not lone, and Windows saw no Win.
+        // Not lone at Win-up, and Windows saw no Win.
         assert_eq!(step(true, Ev::WinUp, Verdict::Pass, true, false), Step::Drop);
     }
 
