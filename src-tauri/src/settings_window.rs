@@ -41,6 +41,9 @@ pub fn open_on(app: &AppHandle, tab: Option<&str>) {
         .build();
     match built {
         Ok(w) => {
+            if let Ok(h) = w.hwnd() {
+                crate::window::guard_dead_keys(app, h.0 as isize);
+            }
             // A pause for hotkey capture (bar and direct keys) must never outlive the window.
             let handle = app.clone();
             w.on_window_event(move |event| {

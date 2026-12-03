@@ -619,6 +619,7 @@ pub fn install_handlers(app: &AppHandle) {
     let Some(w) = bar(app) else { return };
     if let Ok(h) = w.hwnd() {
         BAR_HWND.store(h.0 as isize, Ordering::SeqCst);
+        guard_dead_keys(app, h.0 as isize);
     }
     let handle = app.clone();
     w.on_window_event(move |event| match event {
@@ -629,6 +630,12 @@ pub fn install_handlers(app: &AppHandle) {
         }
         _ => {}
     });
+}
+
+/// Keeps tao from crashing on a dead key (see `dead_keys`); the subclass has
+/// to go in on the window's own (main) thread.
+pub fn guard_dead_keys(app: &AppHandle, hwnd: isize) {
+    let _ = app.run_on_main_thread(move || crate::dead_keys::guard(hwnd));
 }
 
 /// The bar window's handle once its handlers are installed (0 before).

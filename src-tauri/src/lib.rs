@@ -6,6 +6,7 @@ mod clipboard;
 mod env_refresh;
 mod cliphistory;
 mod cloud_roots;
+mod dead_keys;
 mod chores;
 mod commands;
 mod config;
