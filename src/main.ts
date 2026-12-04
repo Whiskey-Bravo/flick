@@ -156,6 +156,12 @@ function renderIcon(item: Item): HTMLSpanElement {
     if (pick.visible) img.classList.add("loaded");
   }
   box.append(img);
+  if (item.running) {
+    const dot = document.createElement("span");
+    dot.className = "running";
+    dot.title = "Running";
+    box.append(dot);
+  }
   return box;
 }
 

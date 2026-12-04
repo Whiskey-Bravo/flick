@@ -14,6 +14,7 @@ export type Item = {
   panel: string; // SVG markup from Flick's backend to show large instead of the list, "" = none
   live: boolean; // the row changes by itself: ask again every second while it shows
   folder: string; // absolute path ending in a backslash when the row is a folder that can unfold, "" = not
+  running?: boolean; // an app with an open window: a dot under its icon
 };
 export type Action = "reveal" | "open_folder" | "copy_path" | "admin" | "uninstall" | "close" | "close_window" | "copy" | "save_picture" | "open_terminal" | "open_in_claude" | "compress" | "properties" | "open_with" | "copy_file" | "rename" | "delete" | "keep_offline" | "free_up_space" | "more_options";
 export type Modifier = "none" | "ctrl" | "ctrl_shift";

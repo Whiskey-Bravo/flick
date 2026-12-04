@@ -476,10 +476,9 @@ impl RowCtx<'_> {
         if self.plans.contains_key(&e.target) {
             actions.push(Action::Uninstall);
         }
-        if let Some((list, snap)) = &self.windows {
-            if !windows_of(e, &self.exes, list, snap).is_empty() {
-                actions.push(Action::Close);
-            }
+        let running = self.windows.as_ref().is_some_and(|(list, snap)| !windows_of(e, &self.exes, list, snap).is_empty());
+        if running {
+            actions.push(Action::Close);
         }
         ResultItem {
             id: e.target.clone(),
@@ -491,6 +490,7 @@ impl RowCtx<'_> {
             icon: format!("file:{}", e.target),
             pinnable: true,
             actions,
+            running,
             ..Default::default()
         }
     }
@@ -1673,6 +1673,18 @@ mod tests {
         assert_eq!(actions_of(&p, &calc), [Action::Uninstall]);
         // Query rows carry the same actions.
         assert_eq!(p.query(&q("foo"))[0].actions.len(), 4);
+    }
+
+    #[test]
+    fn rows_with_an_open_window_are_running() {
+        let rec = Arc::new(RecordingLauncher::default());
+        let p = app_with_programs(&rec);
+        assert!(!p.item(r"C:\Foo.lnk").unwrap().running, "no window list yet");
+        let (list, _) = fake_windows(vec![win(1, 10, FOO_EXE, false)], &[]);
+        p.set_windows(list);
+        assert!(p.item(r"C:\Foo.lnk").unwrap().running);
+        assert!(p.query(&q("foo"))[0].running);
+        assert!(!p.item(r"C:\Loose.lnk").unwrap().running);
     }
 
     #[test]

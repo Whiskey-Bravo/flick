@@ -109,6 +109,9 @@ pub struct ResultItem {
     /// Absolute path ending in `\` when the row is a folder the bar can unfold
     /// ("" = not a folder).
     pub folder: String,
+    /// An app with an open window: the bar shows a dot under its icon.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
     /// A computed answer: in plain queries the engine puts it above every other row.
     #[serde(skip)]
     pub top: bool,

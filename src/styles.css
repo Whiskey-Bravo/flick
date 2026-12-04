@@ -339,8 +339,21 @@ input {
 
 .icon {
   flex: none;
+  position: relative;
   width: 24px;
   height: 24px;
+}
+
+/* An app with an open window, like the taskbar's mark. */
+.icon .running {
+  position: absolute;
+  left: 50%;
+  bottom: -5px;
+  width: 4px;
+  height: 4px;
+  margin-left: -2px;
+  border-radius: 50%;
+  background: var(--accent);
 }
 
 .icon img {
