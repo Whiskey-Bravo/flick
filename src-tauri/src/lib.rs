@@ -156,6 +156,8 @@ struct Providers {
     qr: Arc<QrProvider>,
     /// `password`, `uuid`, `lorem`, `hash`: made on the spot, forgotten when the bar hides.
     make: Arc<MakeProvider>,
+    /// `json`, `upper`, `b64`…: the clipboard text changed, forgotten when the bar hides.
+    texttools: Arc<providers::texttools::TextToolsProvider>,
     /// Saved texts from the config, pasted by name.
     snippets: Arc<providers::snippets::SnippetsProvider>,
     shortcuts: Arc<ShortcutsProvider>,
@@ -212,6 +214,7 @@ impl Providers {
             clips: capture.clips,
             qr: capture.qr,
             make: capture.make,
+            texttools: capture.texttools,
             snippets: capture.snippets,
             shortcuts: {
                 let shortcuts = ShortcutsProvider::new(launcher.clone(), distro);
@@ -254,6 +257,7 @@ impl Providers {
         self.clips.forget();
         self.qr.forget();
         self.make.forget();
+        self.texttools.forget();
         self.words.hide();
     }
 }
@@ -445,6 +449,7 @@ struct Capture {
     clips: Arc<ClipsProvider>,
     qr: Arc<QrProvider>,
     make: Arc<MakeProvider>,
+    texttools: Arc<providers::texttools::TextToolsProvider>,
     snippets: Arc<providers::snippets::SnippetsProvider>,
 }
 
@@ -475,6 +480,12 @@ impl Capture {
     ) -> Self {
         Capture {
             snippets: Arc::new(providers::snippets::SnippetsProvider::new(clipboard.clone(), sequence.clone())),
+            texttools: Arc::new(providers::texttools::TextToolsProvider::new(
+                text.clone(),
+                clipboard.clone(),
+                sequence.clone(),
+                on_ready.clone(),
+            )),
             clips: Arc::new(ClipsProvider::new(history, launcher, now, on_ready.clone(), sequence)),
             qr: Arc::new(QrProvider::new(text.clone(), clipboard.clone(), on_ready.clone())),
             make: Arc::new(MakeProvider::new(text, clipboard, Arc::new(providers::make::OsRandom), on_ready)),
@@ -878,6 +889,7 @@ fn build_engine(
         Box::new(p.clips.clone()),
         Box::new(p.qr.clone()),
         Box::new(p.make.clone()),
+        Box::new(p.texttools.clone()),
         Box::new(SnipProvider),
         Box::new(ColorProvider),
         Box::new(p.games.clone()),
@@ -2083,6 +2095,7 @@ mod tests {
             clips: capture.clips,
             qr: capture.qr,
             make: capture.make,
+            texttools: capture.texttools,
             snippets: capture.snippets,
             shortcuts: ShortcutsProvider::new(launcher.clone(), "Debian"),
             claude: providers::claude::ClaudeProvider::new(launcher.clone()),
@@ -2480,6 +2493,9 @@ mod tests {
                 "qr / qr some text",
                 "password / password 32",
                 "uuid / lorem / hash",
+                "json / json min / upper / lower / title",
+                "snake / camel / kebab / trim / count",
+                "b64 / b64 decode / url / url decode",
                 "snip",
                 "color",
                 "your shortcuts",
@@ -2513,7 +2529,7 @@ mod tests {
                 "Right / Left",
             ]
         );
-        let flick = &help[37];
+        let flick = &help[40];
         assert_eq!(flick.subtitle, "open the config file to change the hotkey, file folders and shortcuts");
         assert_eq!(flick.id, "flick config");
     }
@@ -2521,7 +2537,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 47);
+        assert_eq!(r.engine.query("Help", None).len(), 50);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));
