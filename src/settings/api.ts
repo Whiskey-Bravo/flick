@@ -60,6 +60,8 @@ export type Config = {
   win_key: boolean;
   show_taskbar: boolean;
   tab_completion: boolean;
+  /** "" is none (the default yellow). */
+  emoji_skin_tone: string;
   /** "" is dark. */
   theme: string;
   /** Left out of the config while it has no colours. */
@@ -105,6 +107,7 @@ export type Setting =
   | { key: "win_key"; value: boolean }
   | { key: "show_taskbar"; value: boolean }
   | { key: "tab_completion"; value: boolean }
+  | { key: "emoji_skin_tone"; value: string }
   | { key: "theme"; value: string }
   | { key: "animations"; value: string }
   | { key: "custom_theme"; value: CustomTheme };

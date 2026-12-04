@@ -160,6 +160,8 @@ struct Providers {
     texttools: Arc<providers::texttools::TextToolsProvider>,
     /// Saved texts from the config, pasted by name.
     snippets: Arc<providers::snippets::SnippetsProvider>,
+    /// `:herz`, `emoji heart`: emoji and symbols, pasted.
+    emoji: Arc<providers::emoji::EmojiProvider>,
     shortcuts: Arc<ShortcutsProvider>,
     /// "Open in Claude": the prompt step after the folder action.
     claude: Arc<providers::claude::ClaudeProvider>,
@@ -216,6 +218,7 @@ impl Providers {
             make: capture.make,
             texttools: capture.texttools,
             snippets: capture.snippets,
+            emoji: capture.emoji,
             shortcuts: {
                 let shortcuts = ShortcutsProvider::new(launcher.clone(), distro);
                 // Looked at again on every reload (`reload_with`).
@@ -451,6 +454,7 @@ struct Capture {
     make: Arc<MakeProvider>,
     texttools: Arc<providers::texttools::TextToolsProvider>,
     snippets: Arc<providers::snippets::SnippetsProvider>,
+    emoji: Arc<providers::emoji::EmojiProvider>,
 }
 
 impl Capture {
@@ -480,6 +484,7 @@ impl Capture {
     ) -> Self {
         Capture {
             snippets: Arc::new(providers::snippets::SnippetsProvider::new(clipboard.clone(), sequence.clone())),
+            emoji: Arc::new(providers::emoji::EmojiProvider::new(clipboard.clone(), sequence.clone())),
             texttools: Arc::new(providers::texttools::TextToolsProvider::new(
                 text.clone(),
                 clipboard.clone(),
@@ -898,6 +903,7 @@ fn build_engine(
         Box::new(p.shortcuts.clone()),
         Box::new(p.claude.clone()),
         Box::new(p.snippets.clone()),
+        Box::new(p.emoji.clone()),
         Box::new(p.wsl.clone()),
         Box::new(SettingsProvider),
         Box::new(p.system.clone()),
@@ -1026,6 +1032,7 @@ fn push_config(p: &Providers, old: &Config, new: &Config, detected: &WslState) -
     p.words.set_languages(&new.tr_languages);
     p.workspaces.set(new.workspaces.clone());
     p.snippets.set(new.snippets.clone());
+    p.emoji.set_tone(&new.emoji_skin_tone);
     // Unchanged roots are not re-set: that would restart a running scan and
     // re-register the watcher for nothing. No disk access here (see
     // `FilesProvider::rewatch`).
@@ -1266,6 +1273,7 @@ fn setup(app: &AppHandle) {
     providers.words.set_languages(&loaded.config.tr_languages);
     providers.workspaces.set(loaded.config.workspaces.clone());
     providers.snippets.set(loaded.config.snippets.clone());
+    providers.emoji.set_tone(&loaded.config.emoji_skin_tone);
     // Cheap (no watcher yet, no scan): the first file scan uses these roots.
     providers.files.set_roots(loaded.config.file_roots.clone());
     let ranking = Arc::new(Ranking::load(picks_path()));
@@ -2097,6 +2105,7 @@ mod tests {
             make: capture.make,
             texttools: capture.texttools,
             snippets: capture.snippets,
+            emoji: capture.emoji,
             shortcuts: ShortcutsProvider::new(launcher.clone(), "Debian"),
             claude: providers::claude::ClaudeProvider::new(launcher.clone()),
             wsl: WslProvider::new(launcher.clone(), "Debian"),
@@ -2500,6 +2509,7 @@ mod tests {
                 "color",
                 "your shortcuts",
                 "your snippets",
+                ":herz / :heart / :pfeil / emoji thumbs",
                 "> htop -d 10",
                 "bluetooth",
                 "mute / vol 30 / next song / dark mode / wifi off",
@@ -2529,7 +2539,7 @@ mod tests {
                 "Right / Left",
             ]
         );
-        let flick = &help[40];
+        let flick = &help[41];
         assert_eq!(flick.subtitle, "open the config file to change the hotkey, file folders and shortcuts");
         assert_eq!(flick.id, "flick config");
     }
@@ -2537,7 +2547,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 50);
+        assert_eq!(r.engine.query("Help", None).len(), 51);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));

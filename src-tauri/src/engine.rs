@@ -18,7 +18,7 @@ pub const MAX_RESULTS: usize = 50;
 pub const PAGE: usize = 8;
 /// Cap for the truly empty bar (welcome, pins, recents).
 pub const EMPTY_BAR_ROWS: usize = 8;
-/// Cap for routed, claimed and scoped queries (file lists, shell history, help).
+/// Cap for routed, claimed and scoped queries (file lists, shell history).
 pub const ROUTED_MAX_RESULTS: usize = 50;
 /// Provider name of help items, and the word that routes to the help list.
 pub const HELP: &str = "help";
@@ -434,7 +434,8 @@ impl Engine {
     }
 
     /// Every provider's help lines in registration order, then the engine's own,
-    /// filtered by `filter` and kept in that order (not score order).
+    /// filtered by `filter` and kept in that order (not score order). Not
+    /// capped: the lines are Flick's own, and every one should show.
     fn help_items(&self, filter: &str) -> Vec<ResultItem> {
         let own = [
             HelpLine { example: "help".into(), about: "show this list".into(), fill: String::new() },
@@ -449,7 +450,6 @@ impl Engine {
             .flat_map(|p| p.help())
             .chain(own)
             .filter(|l| filter.is_empty() || fuzzy::score(filter, &format!("{} {}", l.example, l.about)).is_some())
-            .take(ROUTED_MAX_RESULTS)
             .enumerate()
             .map(|(i, l)| ResultItem {
                 id: l.fill,

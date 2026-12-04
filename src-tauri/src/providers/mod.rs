@@ -16,6 +16,7 @@ pub mod history;
 pub mod devices;
 pub mod path;
 pub mod power;
+pub mod emoji;
 pub mod make;
 pub mod texttools;
 pub mod qr;

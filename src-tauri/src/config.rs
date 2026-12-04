@@ -53,6 +53,9 @@ pub(crate) const DEFAULT_FILE: &str = "\
 ## tab_completion: the rest of the top result's name shows in grey as you type and Tab takes it; no row is highlighted until you press Down (true: on).
 # tab_completion = false
 ##
+## emoji_skin_tone: the skin tone of emoji found with : (light, medium-light, medium, medium-dark or dark). Unset: the default yellow.
+# emoji_skin_tone = \"medium\"
+##
 ## theme: dark, light, midnight, frost, ember, ocean, forest, grape, rose, sand, mint, sakura, glass, acrylic (Windows' live blur; Windows 11 22H2 or later) or custom (your own colours, below).
 # theme = \"dark\"
 ## custom_theme: the colours of theme = \"custom\". Any you leave out are taken from dark.
@@ -145,6 +148,8 @@ pub struct Config {
     /// The bar previews the top result's name in grey; Tab takes it, and no
     /// row is highlighted until the rows are moved through.
     pub tab_completion: bool,
+    /// The skin tone `:` emoji get: one of [`crate::providers::emoji::TONES`]; empty means none.
+    pub emoji_skin_tone: String,
     /// The bar's look: one of [`crate::theme::THEMES`]; empty means dark.
     pub theme: String,
     /// The colours of `theme = "custom"`.
@@ -183,6 +188,7 @@ impl Default for Config {
             win_key: false,
             show_taskbar: false,
             tab_completion: false,
+            emoji_skin_tone: String::new(),
             theme: String::new(),
             custom_theme: crate::theme::CustomTheme::default(),
             animations: String::new(),
@@ -349,6 +355,7 @@ pub fn is_command_word(word: &str) -> bool {
         }
     });
     routed
+        || crate::providers::emoji::is_command(word)
         || std::iter::once(crate::engine::HELP)
             .chain(timers::WORDS)
             .chain(words::WORDS)
@@ -575,6 +582,7 @@ pub fn validate(c: &Config) -> Result<(), String> {
         return Err("temperature_unit must be \"c\" or \"f\"".into());
     }
     crate::theme::validate(&c.theme, &c.custom_theme, &c.animations)?;
+    crate::providers::emoji::validate_tone(&c.emoji_skin_tone)?;
     crate::providers::words::validate_languages(&c.tr_languages)?;
     let engine = &c.search_engine;
     let engine_ok = engine.is_empty() || (engine.starts_with("https://") && engine.contains("{arg}"));

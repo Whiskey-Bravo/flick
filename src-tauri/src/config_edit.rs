@@ -26,6 +26,7 @@ pub enum Setting {
     WinKey(bool),
     ShowTaskbar(bool),
     TabCompletion(bool),
+    EmojiSkinTone(String),
     Theme(String),
     Animations(String),
     /// The custom theme's colours; one with no colours removes the line.
@@ -224,6 +225,7 @@ pub fn set(text: &str, setting: &Setting) -> Result<String, String> {
         Setting::WinKey(b) => ("win_key", Some(Value::from(*b))),
         Setting::ShowTaskbar(b) => ("show_taskbar", Some(Value::from(*b))),
         Setting::TabCompletion(b) => ("tab_completion", Some(Value::from(*b))),
+        Setting::EmojiSkinTone(s) => ("emoji_skin_tone", text_value(s)),
         Setting::Theme(s) => ("theme", text_value(s)),
         Setting::Animations(s) => ("animations", text_value(s)),
         Setting::CustomTheme(custom) => ("custom_theme", (!custom.is_empty()).then(|| custom_theme_value(custom))),
@@ -667,6 +669,15 @@ mod tests {
         let out = set(&out, &Setting::TrLanguages(vec![])).unwrap();
         assert!(config::parse(&out).unwrap().tr_languages.is_empty());
         assert!(!out.contains("tr_languages"), "{out}");
+    }
+
+    #[test]
+    fn emoji_skin_tone_is_written_read_back_and_checked() {
+        let out = set("", &Setting::EmojiSkinTone("medium-dark".into())).unwrap();
+        assert_eq!(config::parse(&out).unwrap().emoji_skin_tone, "medium-dark");
+        assert_eq!(config::parse(&set(&out, &Setting::EmojiSkinTone(String::new())).unwrap()).unwrap().emoji_skin_tone, "");
+        let e = set("", &Setting::EmojiSkinTone("purple".into())).unwrap_err();
+        assert!(e.contains("emoji_skin_tone"), "{e}");
     }
 
     #[test]

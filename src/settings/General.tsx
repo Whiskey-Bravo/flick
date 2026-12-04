@@ -12,6 +12,16 @@ import { useSaver } from "./saver";
 
 let calls: Promise<unknown> = Promise.resolve();
 
+/** The config's `emoji_skin_tone` values, as shown. */
+const SKIN_TONES: [string, string][] = [
+  ["", "Default (yellow)"],
+  ["light", "Light \u{1F44D}\u{1F3FB}"],
+  ["medium-light", "Medium-light \u{1F44D}\u{1F3FC}"],
+  ["medium", "Medium \u{1F44D}\u{1F3FD}"],
+  ["medium-dark", "Medium-dark \u{1F44D}\u{1F3FE}"],
+  ["dark", "Dark \u{1F44D}\u{1F3FF}"],
+];
+
 export function General({ state }: { state: SettingsState }) {
   const { config, distros } = state;
   const { errors, save } = useSaver(state);
@@ -191,6 +201,23 @@ export function General({ state }: { state: SettingsState }) {
           press Down; Enter still opens the top result.
         </p>
         {errors.tab_completion && <p class="error">{errors.tab_completion}</p>}
+      </div>
+
+      <div class="field">
+        <label for="emoji-tone">Emoji skin tone</label>
+        <select
+          id="emoji-tone"
+          value={config.emoji_skin_tone}
+          onChange={(e) => void save("emoji_skin_tone", { key: "emoji_skin_tone", value: e.currentTarget.value })}
+        >
+          {SKIN_TONES.map(([value, label]) => (
+            <option key={value} value={value}>
+              {label}
+            </option>
+          ))}
+        </select>
+        <p class="hint">For emoji found with : (for example :thumbs or :daumen) that come in skin tones.</p>
+        {errors.emoji_skin_tone && <p class="error">{errors.emoji_skin_tone}</p>}
       </div>
 
       <div class="field">
