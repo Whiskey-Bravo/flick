@@ -18,6 +18,7 @@ Flick can switch to a window, close apps, and steer the PC without the mouse. Ro
 | `vol 30`, `vol up`, `vol down` | Sets or steps the volume |
 | `mute`, `unmute` | Mutes or unmutes the sound |
 | `next song`, `previous song`, `play`, `pause` | Sends the media key to the player |
+| `music`, `playing` | Shows what is playing (song, artist and player, as in Windows' media flyout); Enter plays or pauses it, and the Next and Previous rows skip. With nothing reporting, the rows send the media keys |
 | `dark mode`, `light mode` | Switches the Windows theme |
 | `wifi off`, `wifi on`, `bluetooth off`, `bluetooth on` | Switches the radio (if Windows will not allow it, the Settings page opens) |
 | `night light` | Opens the Night light settings page |
@@ -63,6 +64,8 @@ If your taskbar hides by itself, Flick can bring it up while the bar is open, th
 - Reload (reads the config again and refreshes apps, games, bookmarks, files and shortcut lists)
 - Start at login (switched on the first time a release build starts)
 - Quit
+
+While a timer or a pomodoro runs, the tray icon's tooltip counts down to the next one, for example `Flick: break in 12 min`.
 
 ## Hotkey conflict with PowerToys Run
 

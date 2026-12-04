@@ -8,7 +8,7 @@ The Settings window, themes and animations, updates, and the config file.
 
 Open the Settings window from the tray menu (Settings), by typing `settings` in the bar, or with the Open Settings row on the first-run welcome. Every setting is there, so you never have to open the config file. Changes in General, Search, Quick answers and Updates apply at once; a shortcut, workspace or hotkey is saved when you press Save.
 
-- **General**: the hotkey (click the box and press the keys), Win key opens Flick (see [Win key](windows.md#win-key)), Start at login (a task in Task Scheduler starts Flick within seconds of signing in; it is not listed in Task Manager's Startup apps, so switch it here or in the tray menu), remembering past searches and launches (with a Clear history button), and the WSL distro.
+- **General**: the hotkey (click the box and press the keys), Win key opens Flick (see [Win key](windows.md#win-key)), Start at login (a task in Task Scheduler starts Flick within seconds of signing in; it is not listed in Task Manager's Startup apps, so switch it here or in the tray menu), remembering past searches and launches (with a Clear history button), the skin tone for emoji, and the WSL distro.
 - **Search**: the folders to search (add or remove them) and your pins, which you can reorder or unpin.
 - **Quick answers**: going online, your home city, currency and temperature unit, and the search engine.
 - **Shortcuts**: your list of shortcuts, with an editor that checks each one as you type.
@@ -69,6 +69,7 @@ open = "https://docs.rs"
 - `check_updates`: set to `false` to stop Flick looking for new versions (see [Updates](#updates)). The default is `true`.
 - `tr_languages`: the two languages `tr` translates between, yours first, as codes: `["fr", "en"]`. Unset means German and English.
 - `tab_completion`: set to `true` for a grey preview of the top result that Tab completes (see [Tab completion](typing.md#tab-completion)). The default is `false`.
+- `emoji_skin_tone`: the skin tone for emoji that have one: `light`, `medium-light`, `medium`, `medium-dark` or `dark`. Empty (the default) keeps the yellow ones.
 - `win_key`: set to `true` to open the bar with the Win key on its own (see [Win key](windows.md#win-key)). The default is `false`.
 - `[[shortcut]]`: see Shortcuts.
 - `[[snippet]]`: a `name` (one word) and a `text` (see [Snippets](shortcuts.md#snippets)). Settings writes them for you.

@@ -61,6 +61,8 @@ The config keys for quick answers, all optional:
 - `remind 20m pizza`, `remind 18:30 call mum` (today, or tomorrow when that time has passed), `remind tomorrow 9:00 dentist`: Enter sets it. Up to 7 days ahead.
 - When one is due, Windows shows a notification from Flick with the note (`Timer done` for a timer).
 - `timers` (also `reminders`) lists what is pending with the time left; Enter on one, then Enter again, cancels it.
+- `pomodoro` starts four rounds of 25 minutes of work and 5-minute breaks, with a 15-minute break after the last round. Each change is a notification (`Pomodoro: break (5 min)`, `Pomodoro: back to work (round 2 of 4)`). `pomodoro 50/10` sets 50 minutes of work and 10-minute breaks (the long break is three short ones); `pomodoro stop` ends it, leaving your other timers alone. Starting a new one replaces the one running.
+- While a timer or a pomodoro runs, the tray icon's tooltip says what comes next and when: `Flick: break in 12 min`, or `Flick: timer in 3 min (+1 more)` when several run.
 
 Flick must be running for a timer or reminder to ring. It starts at login, so a reminder for tomorrow rings as long as you are signed in. One that fell due while Flick was not running shows once at the next start, as `Missed: call mum`.
 

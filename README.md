@@ -36,7 +36,7 @@ A word of your choice opens a site, runs a command or starts a script, and can t
 
 ### Clipboard, snips and small chores
 
-Type `v` for your clipboard history, `snip` for a screenshot, `color` to pick a colour off the screen, `qr` to turn text into a QR code, `password` for a fresh random password. Set a `timer 5m`, mute the sound, switch dark mode, connect your headphones, empty the bin.
+Type `v` for your clipboard history, `snip` for a screenshot, `color` to pick a colour off the screen, `qr` to turn text into a QR code, `password` for a fresh random password, `json` or `upper` to tidy the copied text, `:heart` for an emoji. Set a `timer 5m` or a `pomodoro`, see what is playing with `music`, mute the sound, switch dark mode, connect your headphones, empty the bin.
 
 ![A QR code made from typed text](screenshots/qr.png)
 
