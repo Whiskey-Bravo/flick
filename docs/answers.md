@@ -11,7 +11,7 @@ Type a question and the answer appears as the first row, above apps. Enter copie
 | You type | You get |
 |---|---|
 | `12*7`, `15% of 80`, `sqrt(2)`, `2pi` | The result |
-| `5.5 km in m`, `70 f in c`, `3 cups in ml` | The conversion |
+| `5.5 km in m`, `70 f in c`, `3 cups in ml`, `1 km³ in l`, `1 kcal in kj`, `1 bar in psi` | The conversion: length, area, volume, mass, temperature, speed, data, time, energy, power and pressure. Case tells a few symbols apart: `Mm` is megameters but `mm` millimeters, `Mb` megabits but `MB` megabytes |
 | `20 usd in eur`, `$20 in gbp` | The conversion at the European Central Bank's latest rates |
 | `20 usd` | The same, into your home currency |
 | `time` | The time with seconds and the weekday here, with today's date. It counts up while the bar is open; Enter copies the time of that moment |
