@@ -38,6 +38,7 @@ mod providers;
 mod quote;
 mod ranking;
 mod refresh;
+mod media_session;
 mod pomodoro;
 mod reminders;
 mod report;
@@ -163,6 +164,8 @@ struct Providers {
     snippets: Arc<providers::snippets::SnippetsProvider>,
     /// `:herz`, `emoji heart`: emoji and symbols, pasted.
     emoji: Arc<providers::emoji::EmojiProvider>,
+    /// `music`: what plays, read when asked, forgotten when the bar hides.
+    nowplaying: Arc<providers::nowplaying::NowPlayingProvider>,
     shortcuts: Arc<ShortcutsProvider>,
     /// "Open in Claude": the prompt step after the folder action.
     claude: Arc<providers::claude::ClaudeProvider>,
@@ -210,6 +213,7 @@ impl Providers {
             windows: control.windows,
             system: control.system,
             status: control.status,
+            nowplaying: control.nowplaying,
             files: FilesProvider::new(launcher.clone(), Arc::new(WindowsClipboard), Arc::new(file_ops::SystemFileOps)),
             path: browse.path,
             downloads: browse.downloads,
@@ -262,6 +266,7 @@ impl Providers {
         self.qr.forget();
         self.make.forget();
         self.texttools.forget();
+        self.nowplaying.forget();
         self.words.hide();
     }
 }
@@ -366,6 +371,7 @@ struct Control {
     windows: Arc<WindowList>,
     system: Arc<SystemProvider>,
     status: Arc<StatusProvider>,
+    nowplaying: Arc<providers::nowplaying::NowPlayingProvider>,
 }
 
 impl Control {
@@ -387,6 +393,11 @@ impl Control {
             windows,
             system,
             status: Arc::new(StatusProvider::new(store, Arc::new(WindowsClipboard))),
+            nowplaying: Arc::new(providers::nowplaying::NowPlayingProvider::new(
+                Arc::new(media_session::SystemSessions),
+                Arc::new(|key| controls::Controls::media(&SystemControls, key)),
+                on_ready,
+            )),
         }
     }
 }
@@ -908,6 +919,7 @@ fn build_engine(
         Box::new(p.wsl.clone()),
         Box::new(SettingsProvider),
         Box::new(p.system.clone()),
+        Box::new(p.nowplaying.clone()),
         Box::new(p.devices.clone()),
         Box::new(p.status.clone()),
         Box::new(p.chores.clone()),
@@ -2119,6 +2131,11 @@ mod tests {
             texttools: capture.texttools,
             snippets: capture.snippets,
             emoji: capture.emoji,
+            nowplaying: Arc::new(providers::nowplaying::NowPlayingProvider::new(
+                Arc::new(media_session::testing::FakeSessions::default()),
+                Arc::new(|_| Ok(())),
+                Arc::new(|| {}),
+            )),
             shortcuts: ShortcutsProvider::new(launcher.clone(), "Debian"),
             claude: providers::claude::ClaudeProvider::new(launcher.clone()),
             wsl: WslProvider::new(launcher.clone(), "Debian"),
@@ -2526,6 +2543,7 @@ mod tests {
                 "> htop -d 10",
                 "bluetooth",
                 "mute / vol 30 / next song / dark mode / wifi off",
+                "music / playing",
                 "connect headphones",
                 "disconnect headphones",
                 "wifi <name>",
@@ -2553,7 +2571,7 @@ mod tests {
                 "Right / Left",
             ]
         );
-        let flick = &help[42];
+        let flick = &help[43];
         assert_eq!(flick.subtitle, "open the config file to change the hotkey, file folders and shortcuts");
         assert_eq!(flick.id, "flick config");
     }
@@ -2561,7 +2579,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 52);
+        assert_eq!(r.engine.query("Help", None).len(), 53);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));

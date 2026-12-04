@@ -358,6 +358,7 @@ pub fn is_command_word(word: &str) -> bool {
         || crate::providers::emoji::is_command(word)
         || std::iter::once(crate::engine::HELP)
             .chain(timers::WORDS)
+            .chain(crate::providers::nowplaying::WORDS)
             .chain(words::WORDS)
             .chain(devices::WORDS)
             .chain([chores::EJECT])

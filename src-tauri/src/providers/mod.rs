@@ -18,6 +18,7 @@ pub mod path;
 pub mod power;
 pub mod emoji;
 pub mod make;
+pub mod nowplaying;
 pub mod texttools;
 pub mod qr;
 pub mod recent;

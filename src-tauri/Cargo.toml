@@ -34,6 +34,7 @@ windows = { version = "0.61", features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Foundation",
     "Foundation_Collections",
+    "Media_Control",
     "UI_Notifications",
     "Win32_Foundation",
     "Win32_Devices_FunctionDiscovery",
