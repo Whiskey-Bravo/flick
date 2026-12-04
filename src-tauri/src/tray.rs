@@ -60,7 +60,7 @@ pub fn build(
         menu: menu.clone(),
         plain,
         dotted,
-        want: Mutex::new(Want { error: error.map(str::to_string), ignored: false }),
+        want: Mutex::new(Want { error: error.map(str::to_string), ..Want::default() }),
         applied: Mutex::new(Applied {
             shown: Shown { dotted: error.is_some(), line: false, tooltip: tooltip_text(error, false) },
             item: None,
@@ -141,11 +141,17 @@ const TOOLTIP_MAX: usize = 127;
 /// The tray tooltip: what is wrong with the hotkey, and whether the last press
 /// was ignored. At most 127 UTF-16 units, ending in an ellipsis when cut.
 pub fn tooltip_text(error: Option<&str>, ignored: bool) -> String {
-    let text = match (error, ignored) {
-        (None, false) => DEFAULT_TOOLTIP.to_string(),
-        (Some(e), false) => format!("{DEFAULT_TOOLTIP} \u{2014} {e}"),
-        (None, true) => format!("{DEFAULT_TOOLTIP}: {IGNORED_TOOLTIP}"),
-        (Some(e), true) => format!("{DEFAULT_TOOLTIP}: {IGNORED_TOOLTIP}; {e}"),
+    tooltip_with(error, ignored, None)
+}
+
+/// [`tooltip_text`] with the timer countdown first, e.g. `Flick: break in 12 min`.
+fn tooltip_with(error: Option<&str>, ignored: bool, countdown: Option<&str>) -> String {
+    let parts: Vec<&str> = countdown.into_iter().chain(ignored.then_some(IGNORED_TOOLTIP)).collect();
+    let text = match (error, parts.is_empty()) {
+        (None, true) => DEFAULT_TOOLTIP.to_string(),
+        (Some(e), true) => format!("{DEFAULT_TOOLTIP} \u{2014} {e}"),
+        (None, false) => format!("{DEFAULT_TOOLTIP}: {}", parts.join("; ")),
+        (Some(e), false) => format!("{DEFAULT_TOOLTIP}: {}; {e}", parts.join("; ")),
     };
     cut_utf16(&text, TOOLTIP_MAX)
 }
@@ -194,6 +200,8 @@ pub fn with_dot(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
 struct Want {
     error: Option<String>,
     ignored: bool,
+    /// The next timer or pomodoro phase, as `pomodoro::tray_line` says it.
+    countdown: Option<String>,
 }
 
 /// What the tray shows now.
@@ -218,7 +226,7 @@ struct Changes {
 
 fn plan(shown: &Shown, want: &Want) -> Changes {
     let dotted = want.error.is_some();
-    let tooltip = tooltip_text(want.error.as_deref(), want.ignored);
+    let tooltip = tooltip_with(want.error.as_deref(), want.ignored, want.countdown.as_deref());
     Changes {
         icon: (shown.dotted != dotted).then_some(dotted),
         line: (shown.line != want.ignored).then_some(want.ignored),
@@ -322,6 +330,21 @@ pub fn set_ignored(app: &AppHandle, ignored: bool) {
     schedule(app);
 }
 
+/// The countdown of the next timer or pomodoro phase in the tooltip, or none.
+/// Called every few seconds, so it does nothing when the text did not change.
+/// No-op until the tray exists.
+pub fn set_countdown(app: &AppHandle, countdown: Option<&str>) {
+    let Some(state) = app.try_state::<TrayState>() else { return };
+    {
+        let mut want = state.want.lock().unwrap_or_else(|e| e.into_inner());
+        if want.countdown.as_deref() == countdown {
+            return;
+        }
+        want.countdown = countdown.map(str::to_string);
+    }
+    schedule(app);
+}
+
 /// Puts "Update to <version>" at the top of the menu, or takes it out on `None`.
 /// The menu work runs on the main thread, never waited for and never under a
 /// lock. No-op until the tray exists.
@@ -404,7 +427,24 @@ mod tests {
     }
 
     fn want(error: Option<&str>, ignored: bool) -> Want {
-        Want { error: error.map(str::to_string), ignored }
+        Want { error: error.map(str::to_string), ignored, countdown: None }
+    }
+
+    #[test]
+    fn the_countdown_leads_the_tooltip() {
+        assert_eq!(tooltip_with(None, false, Some("break in 12 min")), "Flick: break in 12 min");
+        assert_eq!(
+            tooltip_with(Some("hotkey \"X\" is in use"), true, Some("timer in 3 min (+1 more)")),
+            "Flick: timer in 3 min (+1 more); last press ignored, a full-screen app was in front; hotkey \"X\" is in use"
+        );
+        assert_eq!(tooltip_with(Some("e"), false, Some("work in 4 min")), "Flick: work in 4 min; e");
+        let cut = tooltip_with(Some(&"x".repeat(300)), true, Some("break in 12 min"));
+        assert_eq!(cut.encode_utf16().count(), 127);
+        assert!(cut.starts_with("Flick: break in 12 min; last press ignored"));
+        // A new countdown changes only the tooltip.
+        let w = Want { countdown: Some("break in 5 min".into()), ..want(None, false) };
+        let c = plan(&shown(false, false, None, false), &w);
+        assert_eq!(c, Changes { icon: None, line: None, tooltip: Some("Flick: break in 5 min".into()) });
     }
 
     #[test]

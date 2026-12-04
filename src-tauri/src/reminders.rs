@@ -31,6 +31,9 @@ pub struct Reminder {
     pub due: i64,
     pub text: String,
     pub timer: bool,
+    /// A phase of a pomodoro (`pomodoro stop` cancels these).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pomodoro: bool,
 }
 
 /// Shows a notification with this body.
@@ -179,9 +182,19 @@ impl Reminders {
     /// Keeps a reminder due at `due` (text cut to [`MAX_TEXT`] characters) and
     /// saves it; when the save fails nothing is kept.
     pub fn add(&self, due: SystemTime, text: &str, timer: bool) -> Result<Reminder, String> {
+        self.keep(due, text, timer, false)
+    }
+
+    /// [`Reminders::add`] for a pomodoro phase.
+    pub fn add_pomodoro(&self, due: SystemTime, text: &str) -> Result<Reminder, String> {
+        self.keep(due, text, false, true)
+    }
+
+    fn keep(&self, due: SystemTime, text: &str, timer: bool, pomodoro: bool) -> Result<Reminder, String> {
         let mut st = self.lock();
         self.load(&mut st);
-        let r = Reminder { id: st.next_id, due: unix_ceil(due), text: text.chars().take(MAX_TEXT).collect(), timer };
+        let text = text.chars().take(MAX_TEXT).collect();
+        let r = Reminder { id: st.next_id, due: unix_ceil(due), text, timer, pomodoro };
         let at = st.items.partition_point(|x| x.due <= r.due);
         st.items.insert(at, r.clone());
         if self.save(&st).is_err() {
@@ -655,7 +668,7 @@ mod tests {
 
     #[test]
     fn body_is_timer_done_for_timers() {
-        let r = Reminder { id: 1, due: 0, text: "Timer 5 min".into(), timer: true };
+        let r = Reminder { id: 1, due: 0, text: "Timer 5 min".into(), timer: true, pomodoro: false };
         assert_eq!(body(&r), TIMER_DONE);
         assert_eq!(body(&Reminder { timer: false, ..r }), "Timer 5 min");
     }

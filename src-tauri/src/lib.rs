@@ -38,6 +38,7 @@ mod providers;
 mod quote;
 mod ranking;
 mod refresh;
+mod pomodoro;
 mod reminders;
 mod report;
 mod report_cmd;
@@ -1079,6 +1080,17 @@ fn weather_path() -> PathBuf {
     config::config_path().with_file_name("weather.json")
 }
 
+/// Keeps the tray tooltip's countdown of the next timer or pomodoro phase
+/// current: read from memory every few seconds, applied only when it changed.
+fn start_countdown(app: &AppHandle, reminders: Arc<Reminders>) {
+    let app = app.clone();
+    std::thread::spawn(move || loop {
+        let now = reminders::unix_ceil(std::time::SystemTime::now());
+        tray::set_countdown(&app, pomodoro::tray_line(&reminders.pending(), now).as_deref());
+        std::thread::sleep(std::time::Duration::from_secs(10));
+    });
+}
+
 fn reminders_path() -> PathBuf {
     config::config_path().with_file_name("reminders.json")
 }
@@ -1307,6 +1319,7 @@ fn setup(app: &AppHandle) {
     // Once: reads reminders.json, rings what was missed while Flick was not
     // running, then each one when it falls due. `AppState` keeps it alive.
     providers.reminders.start();
+    start_countdown(app, providers.reminders.clone());
 
     start_index_threads(app, providers);
     updates::start_scheduler(app);
@@ -2524,6 +2537,7 @@ mod tests {
                 "timer 5m",
                 "remind 20m pizza / remind 18:30 call mum",
                 "timers",
+                "pomodoro / pomodoro 50/10 / pomodoro stop",
                 "tr guten Morgen",
                 "def serendipity",
                 "lock / sleep / restart / shut down / sign out",
@@ -2539,7 +2553,7 @@ mod tests {
                 "Right / Left",
             ]
         );
-        let flick = &help[41];
+        let flick = &help[42];
         assert_eq!(flick.subtitle, "open the config file to change the hotkey, file folders and shortcuts");
         assert_eq!(flick.id, "flick config");
     }
@@ -2547,7 +2561,7 @@ mod tests {
     #[test]
     fn help_word_ignores_case() {
         let r = rig(vec![], vec![]);
-        assert_eq!(r.engine.query("Help", None).len(), 51);
+        assert_eq!(r.engine.query("Help", None).len(), 52);
         let filtered = r.engine.query("HELP fi", None);
         assert!(!filtered.is_empty());
         assert!(filtered.iter().all(|i| i.provider == engine::HELP));
