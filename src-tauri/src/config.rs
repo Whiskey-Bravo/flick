@@ -358,7 +358,6 @@ pub fn is_command_word(word: &str) -> bool {
         || crate::providers::emoji::is_command(word)
         || std::iter::once(crate::engine::HELP)
             .chain(timers::WORDS)
-            .chain(crate::providers::nowplaying::WORDS)
             .chain(words::WORDS)
             .chain(devices::WORDS)
             .chain([chores::EJECT])
@@ -826,6 +825,15 @@ pub fn watch(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn music_and_emoji_stay_free_for_shortcuts() {
+        for word in ["music", "playing", "song", "emoji", "Emoji"] {
+            assert!(!super::is_command_word(word), "{word}");
+        }
+        assert!(super::is_command_word(":herz"));
+        assert!(super::is_command_word("timer"));
+    }
+
     use super::*;
 
     #[test]

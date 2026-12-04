@@ -389,6 +389,13 @@ impl Reminders {
     }
 }
 
+/// What to ring of `items` (by due): everything, except that of pomodoro
+/// phases due together (the PC slept, or Flick was off) only the last rings.
+fn ring_list(items: Vec<Reminder>) -> Vec<Reminder> {
+    let last = items.iter().rposition(|r| r.pomodoro);
+    items.into_iter().enumerate().filter(|(i, r)| !r.pomodoro || Some(*i) == last).map(|(_, r)| r).collect()
+}
+
 /// The thread: fires outside the lock, after the save.
 fn run(weak: Weak<Reminders>) {
     let Some(me) = weak.upgrade() else { return };
@@ -399,13 +406,13 @@ fn run(weak: Weak<Reminders>) {
         // or the clock went back meanwhile.
         me.take_missed(&mut st)
     };
-    for r in &missed {
+    for r in &ring_list(missed) {
         me.fire_one(&format!("Missed: {}", body(r)));
     }
     drop(me);
     loop {
         let Some(me) = weak.upgrade() else { return };
-        for r in me.wait_once() {
+        for r in ring_list(me.wait_once()) {
             me.fire_one(&body(&r));
         }
     }
@@ -651,6 +658,21 @@ mod tests {
         assert_eq!(due(19, 30, true), "2026-11-18T19:30:00Z");
         let in_20 = due_at(When::In(Duration::from_secs(1200)), &now).timestamp().to_string();
         assert_eq!(in_20, "2026-11-17T19:20:00Z");
+    }
+
+    #[test]
+    fn pomodoro_phases_due_together_ring_once() {
+        let r = |id: u64, due: i64, text: &str, pomodoro: bool| Reminder { id, due, text: text.into(), timer: false, pomodoro };
+        let due = vec![
+            r(1, 10, "Pomodoro: break (5 min)", true),
+            r(2, 11, "pizza", false),
+            r(3, 12, "Pomodoro: back to work (round 2 of 4)", true),
+            r(4, 13, "Pomodoro: break (5 min)", true),
+        ];
+        let texts: Vec<String> = ring_list(due).into_iter().map(|r| r.text).collect();
+        assert_eq!(texts, ["pizza", "Pomodoro: break (5 min)"]);
+        assert!(ring_list(vec![]).is_empty());
+        assert_eq!(ring_list(vec![r(1, 1, "a", false), r(2, 2, "b", false)]).len(), 2);
     }
 
     #[test]

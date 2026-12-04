@@ -13,7 +13,8 @@ use crate::providers::path::score_in_order;
 
 const NAME: &str = "nowplaying";
 const ICON: &str = "builtin:music";
-/// The words this provider claims, the whole text (any case).
+/// The whole text (any case) that shows the rows. Never claimed, so an app
+/// or folder called Music still shows next to them.
 pub const WORDS: [&str; 4] = ["music", "playing", "song", "now playing"];
 const KEY: &str = "session";
 const NOTHING: &str = "Nothing reports what's playing \u{2014} Enter sends the media key";
@@ -93,7 +94,8 @@ impl Provider for NowPlayingProvider {
 
     /// Memory only; the session is read on a loader thread.
     fn query(&self, q: &Query) -> Vec<ResultItem> {
-        if !self.claims(&q.text) {
+        let text = q.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !WORDS.iter().any(|w| w.eq_ignore_ascii_case(&text)) {
             return vec![];
         }
         let mut rows = self.rows();
@@ -131,11 +133,6 @@ impl Provider for NowPlayingProvider {
             about: "what's playing, with play/pause, next and previous".into(),
             fill: "music".into(),
         }]
-    }
-
-    fn claims(&self, text: &str) -> bool {
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        WORDS.iter().any(|w| w.eq_ignore_ascii_case(&text))
     }
 }
 
@@ -236,15 +233,16 @@ mod tests {
     }
 
     #[test]
-    fn only_the_whole_word_is_claimed() {
+    fn the_rows_join_other_results_for_the_whole_word_only() {
         let g = rig(None);
-        for yes in ["music", "MUSIC", " playing ", "song", "now  playing"] {
-            assert!(g.p.claims(yes), "{yes}");
+        // Never claimed: an app or folder called Music still shows.
+        for word in ["music", "MUSIC", " playing ", "song", "now  playing", "next song"] {
+            assert!(!g.p.claims(word), "{word}");
         }
         for no in ["next song", "music video", "songs", "play", ""] {
-            assert!(!g.p.claims(no), "{no}");
-            assert!(g.p.query(&Query { text: no.into(), scope: None }).is_empty());
+            assert!(g.p.query(&Query { text: no.into(), scope: None }).is_empty(), "{no}");
         }
+        assert_eq!(rows(&g, " Now  playing ").len(), 3);
     }
 
     #[test]

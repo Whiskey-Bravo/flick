@@ -69,7 +69,7 @@ for (const line of lines) {
   kept.push({ emoji, testName: m[4] });
 }
 
-/** The emoji with a tone after its first character, as `apply_tone` builds it. */
+/** The emoji with a tone after its first character, without selectors: `apply_tone`'s result with its FE0F taken out, for looking it up in `all`. */
 function toned(emoji, tone) {
   const [first, ...rest] = [...strip(emoji)];
   return first + tone + rest.join("");

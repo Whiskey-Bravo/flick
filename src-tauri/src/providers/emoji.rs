@@ -177,9 +177,12 @@ pub fn score(e: &Entry, words: &[&str]) -> Option<u32> {
 pub fn apply_tone(e: &Entry, tone: Option<char>) -> String {
     match tone {
         Some(t) if e.toneable => {
-            let mut chars = e.glyph.chars().filter(|&c| c != '\u{FE0F}');
+            // The tone takes the place of a selector right after the first
+            // character; any later one (a ZWJ sequence's `♀️`) stays.
+            let mut chars = e.glyph.chars().peekable();
             let mut out: String = chars.next().into_iter().collect();
             out.push(t);
+            chars.next_if_eq(&'\u{FE0F}');
             out.extend(chars);
             out
         }
@@ -198,10 +201,11 @@ fn asked(text: &str) -> Option<String> {
     (head.eq_ignore_ascii_case(WORD) && (rest.is_empty() || rest.starts_with(' '))).then(|| rest.trim().to_lowercase())
 }
 
-/// Whether `word` is taken by this provider (`:` and `emoji`), so a
-/// workspace or shortcut can't be named that.
+/// Whether `word` is taken by this provider (it starts with `:`), so a
+/// workspace or shortcut can't be named that. `emoji` is not taken: its
+/// rows come among the other results.
 pub fn is_command(word: &str) -> bool {
-    asked(word).is_some()
+    word.trim().starts_with(PREFIX)
 }
 
 fn capitalised(s: &str) -> String {
@@ -251,7 +255,7 @@ impl Provider for EmojiProvider {
 
     /// `:` and `emoji` belong to this provider alone.
     fn claims(&self, text: &str) -> bool {
-        asked(text).is_some()
+        is_command(text)
     }
 
     fn query(&self, q: &Query) -> Vec<ResultItem> {
@@ -342,11 +346,19 @@ mod tests {
     }
 
     #[test]
-    fn only_the_prefix_or_the_word_is_claimed() {
+    fn only_the_prefix_is_claimed() {
         let (p, _) = provider();
-        for yes in [":", ": herz", ":herz", "emoji", "EMOJI herz"] {
+        for yes in [":", ": herz", ":herz"] {
             assert!(p.claims(yes), "{yes}");
         }
+        // `emoji herz` is answered among the other results, so an app or a
+        // shortcut called `emoji` still shows.
+        for word in ["emoji", "EMOJI herz"] {
+            assert!(!p.claims(word), "{word}");
+            assert!(!is_command(word), "{word}");
+        }
+        assert!(!p.query(&q("EMOJI herz")).is_empty());
+        assert!(is_command(":herz"));
         for no in ["emojis", "herz", "c:\\", "12:30", ""] {
             assert!(!p.claims(no), "{no}");
             assert!(p.query(&q(no)).is_empty(), "{no}");
@@ -372,6 +384,12 @@ mod tests {
         let raised = all().iter().find(|e| e.glyph == "\u{261D}\u{FE0F}").unwrap();
         assert!(raised.toneable);
         assert_eq!(apply_tone(raised, Some('\u{1F3FF}')), "\u{261D}\u{1F3FF}");
+        // Only the selector right after the first character goes: a ZWJ
+        // sequence keeps its own, as Unicode's fully-qualified form has it.
+        let runner = all().iter().find(|e| e.glyph == "\u{1F3C3}\u{200D}\u{2640}\u{FE0F}").unwrap();
+        assert_eq!(apply_tone(runner, Some('\u{1F3FD}')), "\u{1F3C3}\u{1F3FD}\u{200D}\u{2640}\u{FE0F}");
+        let golfer = all().iter().find(|e| e.glyph == "\u{1F3CC}\u{FE0F}\u{200D}\u{2640}\u{FE0F}").unwrap();
+        assert_eq!(apply_tone(golfer, Some('\u{1F3FB}')), "\u{1F3CC}\u{1F3FB}\u{200D}\u{2640}\u{FE0F}");
         p.set_tone("");
         assert_eq!(first(&p, ":thumbs up"), "👍  Thumbs up");
         assert!(validate_tone("dark").is_ok() && validate_tone("").is_ok());
