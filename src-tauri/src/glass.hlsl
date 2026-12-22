@@ -18,11 +18,9 @@ static const float2 HOLD_DOWN = float2(0.24, 0.5);
 static const float2 HOLD_UP = float2(0.78, 0.24);
 static const float SATURATION = 1.1;
 
-// The middle, where Windows' own backdrop shows: how far in from the rim the
-// captured picture gives way to it, and the tint over it for the text, which
-// has to do there what `readable` does at the rim.
+// How far in from the rim the captured picture gives way to what Windows shows
+// in the middle (`Behind` in glass_layer.rs, which also makes that readable).
 static const float2 GIVE_WAY = float2(9.0, 26.0);
-static const float MIDDLE_VEIL = 0.36;
 
 Texture2D first : register(t0);
 Texture2D second : register(t1);
@@ -36,7 +34,8 @@ cbuffer Scene : register(b0) {
     float4 panel;      // width, height, corner radius, -
     float4 row;        // x, y, width, height
     float rowRadius;
-    float3 unused0;
+    float split;       // 1 when Windows shows the middle
+    float2 unused0;
     float2 origin;     // the panel's own place, which the picture is seen from
     float2 unused1;
 };
@@ -211,7 +210,7 @@ float4 bend(float4 at : SV_Position) : SV_Target {
         c *= 1.0 - 0.16 * exp(-s * s);
     }
     float4 over = 0;
-    lay(over, dark ? float3(1, 1, 1) : float3(0.078, 0.086, 0.11), MIDDLE_VEIL);
+    lay(over, dark ? float3(1, 1, 1) : float3(0.078, 0.086, 0.11), VEIL);
     if (piece.depth > -900.0) {
         if (piece.depth < 0.0) {
             float s = max(-glass(p - float2(0.0, 2.0), row, rowRadius, ROW_EDGE, 0.0).depth, 0.0) / 5.0;
@@ -221,6 +220,6 @@ float4 bend(float4 at : SV_Position) : SV_Target {
             edge_over(over, piece, LIGHT * (dark ? 0.9 : 0.62), 0.7);
         }
     }
-    float middle = smoothstep(GIVE_WAY.x, GIVE_WAY.y, pane.depth);
+    float middle = smoothstep(GIVE_WAY.x, GIVE_WAY.y, pane.depth) * split;
     return lerp(float4(saturate(c), 1.0), over, middle) * cover;
 }

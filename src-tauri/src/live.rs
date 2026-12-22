@@ -366,7 +366,7 @@ mod session {
         if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height)) {
             // The window has room for one layer: the old one goes first.
             *kept = None;
-            *kept = Some(Kept(on, Layer::new(app, &device, hwnd, (width, height))?));
+            *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height))?));
         }
         let layer = &mut kept.as_mut().ok_or_else(failed)?.1;
         open.session.StartCapture()?;
@@ -385,6 +385,7 @@ mod session {
         let failed = || windows::core::Error::from(E_FAIL);
         let (mut have, mut shown, mut drawn) = (false, false, Scene::default());
         let (mut told, mut told_at, mut ink_due) = (None, Instant::now(), false);
+        let mut looked = RECT::default();
         loop {
             let moving = have && shared.read(MOVING) == 1;
             let mut arrived = false;
@@ -412,6 +413,10 @@ mod session {
             let now = rect_of(hwnd).ok_or_else(failed)?;
             if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != layer.size || monitor_of(hwnd) != Some((monitor, area)) {
                 return Ok(End::Moved);
+            }
+            if now != looked {
+                layer.look_behind(now);
+                looked = now;
             }
             let mut changed = false;
             if let Some((frame, piece)) = arrived.then(|| newest(pool)).flatten().zip(piece_on(area, now)) {
@@ -445,6 +450,7 @@ mod session {
             if ink_due && told_at.elapsed() >= INK_POLL {
                 ink_due = false;
                 told_at = Instant::now();
+                layer.look_behind(now);
                 let brightness = layer.brightness()?;
                 if told != Some(brightness) {
                     told = Some(brightness);
