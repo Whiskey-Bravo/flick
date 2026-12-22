@@ -147,6 +147,7 @@ export type State = {
   keep: { provider: string; id: string; chain?: string; index?: number } | null; // row to stay on when the re-query's results arrive; `chain` only for a row inside a folder; `index`: where to go when that row is gone (a deleted one)
   browsed: boolean; // the rows were moved through (arrows or mouse) since the bar opened or the text changed: Up no longer recalls
   kept: boolean; // `items` are the last show's empty-bar rows, on screen until the fresh ones arrive
+  emptyItems: Item[]; // the empty bar's last answer, whatever the bar shows now: the next show opens on it
   tabCompletion: boolean; // the "Tab completion" setting: a grey preview, and no highlight until the rows are moved through
   unfolded: Record<string, Fold>; // the unfolded folders, by their row's key
   rename: { item: Item; chain: string; before: { text: string; selected: number; top: number } } | null; // the row being renamed in the bar, and what to restore
@@ -227,6 +228,7 @@ export const initial: State = {
   keep: null,
   browsed: false,
   kept: false,
+  emptyItems: [],
   tabCompletion: false,
   unfolded: {},
   rename: null,
@@ -334,10 +336,23 @@ const keepOf = (row: Row): NonNullable<State["keep"]> =>
   row.chain === "" ? { provider: row.provider, id: row.id } : { provider: row.provider, id: row.id, chain: row.chain };
 const done = (state: State, effects: Effect[] = []): Result => ({ state, effects });
 
+// The empty bar's own rows after `e`: its newest answer, with pin marks kept
+// up to date. Nothing else touches them, so they outlive searches, pick lists
+// and direct hotkeys.
+function emptyRowsAfter(s: State, e: Event): Item[] {
+  if (e.type === "results" && s.text === "" && !s.scope && !s.rename) return e.items;
+  if (e.type === "pinned" && s.emptyItems.some((i) => i.provider === e.provider && i.id === e.id && i.pinned !== e.pinned)) {
+    return s.emptyItems.map((i) => (i.provider === e.provider && i.id === e.id ? { ...i, pinned: e.pinned } : i));
+  }
+  return s.emptyItems;
+}
+
 // Remembers what the last query asked for, and drops a pending "keep this row"
 // unless the query is the re-query that asked for it.
 export function reduce(s: State, e: Event): Result {
-  const stepped = step(s, e);
+  const moved = step(s, e);
+  const emptyItems = emptyRowsAfter(s, e);
+  const stepped = moved.state.emptyItems === emptyItems ? moved : done({ ...moved.state, emptyItems }, moved.effects);
   // A second Enter's meaning goes when the row is no longer armed.
   const r = stepped.state.armed === null && stepped.state.armedAction !== null
     ? done({ ...stepped.state, armedAction: null }, stepped.effects)
@@ -362,17 +377,15 @@ function step(s: State, e: Event): Result {
         { type: "query", text: "", scope: null },
         { type: "loadPast" },
       ];
-      // Closed as an empty bar showing the empty query's rows: they stay up
-      // until the fresh ones replace them, so the list doesn't vanish and come
-      // back as the bar opens. An Enter meanwhile waits for the fresh rows and
-      // runs only if the row it was pressed on is still there (see "results").
-      // Otherwise (typed text, a pick list, a direct hotkey's row, rows still
-      // waiting for the empty query's answer) the bar opens with no rows and
-      // an Enter does nothing until they arrive.
-      const emptyRows = s.queried?.text === "" && s.queried.scope === null && !s.awaiting;
-      if (s.text === "" && !s.scope && !s.armed && emptyRows && s.items.length > 0) {
+      // The empty bar's last rows are up at once, whatever the bar held when
+      // it closed, until the fresh ones replace them: the list doesn't grow in
+      // from nothing at every open. An Enter meanwhile waits for the fresh
+      // rows and runs only if the row it was pressed on is still there (see
+      // "results"). Before the first answer the bar opens with no rows and an
+      // Enter does nothing until they arrive.
+      if (s.emptyItems.length > 0) {
         return done(
-          fit({ ...fresh, items: s.items, selected: emptyBarSelection(s.items), awaiting: true, kept: true }),
+          fit({ ...fresh, items: s.emptyItems, selected: emptyBarSelection(s.emptyItems), awaiting: true, kept: true }),
           effects,
         );
       }
@@ -413,7 +426,8 @@ function step(s: State, e: Event): Result {
       // leaves the typed name in the field.
       return done(fit({ ...(s.rename && s.pending ? s : leaveRename(s)), armed: null, queued: null, menu: null }));
     case "answersReady": {
-      // A folder read finished, or a rate or forecast arrived: ask again for
+      // A folder read finished, a rate or forecast arrived, or the open windows
+      // were read (the empty bar's running marks): ask again for
       // every folder still being read (or shown as one that can't be opened:
       // a slow read says so after a while, and may still finish), and for the
       // rows when the text is still what was asked and the bar is showing it.
@@ -424,7 +438,6 @@ function step(s: State, e: Event): Result {
             .map(([key, f]): Effect => ({ type: "unfold", key, path: f.path }));
       const q = s.queried;
       if (s.hidden || s.rename || !q || q.text !== s.text || q.scope !== (s.scope?.name ?? null)) return done(s, again);
-      if (s.text.trim() === "" && !s.scope) return done(s, again);
       const sel = shownRows(s)[s.selected];
       // While typed text is still waiting for its answer, the rows are for older text.
       // A keep still waiting for its re-query (after a delete or rename: where the

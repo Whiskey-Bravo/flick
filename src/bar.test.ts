@@ -138,7 +138,8 @@ describe("bar", () => {
       { type: "hidden" },
     ).state;
     expect(s.awaiting).toBe(true);
-    expect(run(s, { type: "shown" }).state.items).toEqual([]);
+    // The empty bar's own last rows come up, never those for `x`.
+    expect(run(s, { type: "shown" }).state.items.map((i) => i.id)).toEqual(["a"]);
   });
 
   it("an Enter on a kept row runs only if the fresh rows still have that row", () => {
@@ -175,11 +176,36 @@ describe("bar", () => {
     expect(run(armed, { type: "shown" }).state.items).toEqual([]);
   });
 
-  it("a bar closed with text or in a pick list opens empty", () => {
-    const typed = run(withItems(item("a")), { type: "input", text: "x" }, { type: "results", items: [item("x")] }).state;
-    expect(run(typed, { type: "shown" }).state.items).toEqual([]);
-    const scoped = run(initial, { type: "outcome", outcome: { kind: "step", prompt: "Search", scope: "web" } }, { type: "results", items: [item("w")] }).state;
-    expect(run(scoped, { type: "shown" }).state.items).toEqual([]);
+  it("a bar closed with text or in a pick list opens on the empty bar's last rows", () => {
+    // So the list is there at once and does not grow in from nothing.
+    const typed = run(withItems(item("a")), { type: "input", text: "x" }, { type: "results", items: [item("x")] }, { type: "hidden" }).state;
+    const shown = run(typed, { type: "shown" }).state;
+    expect([shown.items.map((i) => i.id), shown.kept, shown.awaiting]).toEqual([["a"], true, true]);
+    const scoped = run(withItems(item("a")), { type: "outcome", outcome: { kind: "step", prompt: "Search", scope: "web" } }, { type: "results", items: [item("w")] }).state;
+    expect(run(scoped, { type: "shown" }).state.items.map((i) => i.id)).toEqual(["a"]);
+    // A direct hotkey's row in between changes nothing.
+    const armed = run(typed, { type: "armed", item: item("h", true) }, { type: "hidden" }, { type: "shown" }).state;
+    expect(armed.items.map((i) => i.id)).toEqual(["a"]);
+    // Nothing is known before the empty bar's first answer.
+    expect(run(initial, { type: "input", text: "x" }, { type: "results", items: [item("x")] }, { type: "shown" }).state.items).toEqual([]);
+  });
+
+  it("the empty bar's remembered rows follow a pin change made from a search", () => {
+    const typed = run(withItems(item("a")), { type: "input", text: "a" }, { type: "results", items: [item("a")] }).state;
+    const pinned = run(typed, { type: "pinned", provider: "apps", id: "a", pinned: true }, { type: "shown" }).state;
+    expect(pinned.items[0].pinned).toBe(true);
+  });
+
+  it("the empty bar asks again when the open windows were read, and keeps its row", () => {
+    const s = run(initial, { type: "shown" }, { type: "results", items: [item("a"), item("b")] }, key("ArrowDown")).state;
+    const again = run(s, { type: "answersReady" });
+    expect(again.effects).toEqual([{ type: "query", text: "", scope: null, keepSelection: true }]);
+    const fresh = run(again.state, { type: "results", items: [{ ...item("a"), running: true }, item("b")] }).state;
+    expect([fresh.items[0].running, fresh.selected]).toEqual([true, s.selected]);
+    // Still waiting for its first answer: that one may be from before the read.
+    const early = run(initial, { type: "shown" }, { type: "answersReady" });
+    expect(early.effects).toEqual([{ type: "query", text: "", scope: null, keepSelection: true }]);
+    expect(run(early.state, { type: "hidden" }, { type: "answersReady" }).effects).toEqual([]);
   });
 
   it("queries the empty text when shown", () => {
@@ -1901,9 +1927,12 @@ describe("folder unfolding", () => {
         { type: "unfold", key: kD, path: "C:\\D\\" },
         { type: "unfold", key: kSub, path: "C:\\x\\sub\\" },
       ]);
-      // On the empty bar, where today nothing is asked again.
+      // On the empty bar too: its rows show which apps are open.
       const empty = run(run(initial, { type: "shown" }, { type: "results", items: [D] }).state, R).state;
-      expect(run(empty, { type: "answersReady" }).effects).toEqual([{ type: "unfold", key: kD, path: "C:\\D\\" }]);
+      expect(run(empty, { type: "answersReady" }).effects).toEqual([
+        { type: "query", text: "", scope: null, keepSelection: true },
+        { type: "unfold", key: kD, path: "C:\\D\\" },
+      ]);
       // Never while hidden.
       expect(run({ ...s, hidden: true }, { type: "answersReady" }).effects).toEqual([]);
     });
