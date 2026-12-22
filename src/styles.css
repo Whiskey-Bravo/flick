@@ -27,8 +27,8 @@
    are lighter washes over it. */
 :root[data-glass="true"] {
   --row: color-mix(in srgb, var(--surface) 20%, transparent);
-  --dim: color-mix(in srgb, var(--muted) 90%, transparent);
-  --faint: color-mix(in srgb, var(--muted) 62%, transparent);
+  --dim: color-mix(in srgb, var(--text) 85%, transparent);
+  --faint: color-mix(in srgb, var(--text) 70%, transparent);
   --thumb: color-mix(in srgb, var(--text) 40%, transparent);
   --menu: color-mix(in srgb, var(--bg) 88%, var(--text));
   --menu-border: color-mix(in srgb, var(--text) 24%, transparent);
@@ -127,7 +127,7 @@ body {
   position: absolute;
   inset: -12px;
   background: var(--backdrop, none) 0 4px / 680px 460px no-repeat;
-  filter: blur(4px);
+  filter: blur(5.5px);
 }
 
 /* A veil in the theme's background colour for the text (dark under white
@@ -149,6 +149,16 @@ body {
     inset 0 -1px 0 0 rgb(255 255 255 / 0.22),
     inset 0 0 14px rgb(255 255 255 / 0.1),
     /* Light scattered inside the glass's edge: a soft milky band at the rim. */
+    inset 0 0 26px 3px rgb(255 255 255 / 0.2);
+}
+
+/* Dark ink means a light picture, where a rim of white light alone would not
+   show: a thin dark line holds the pane's shape. */
+:root[data-glass="true"][data-ink="dark"] .glass-tint {
+  box-shadow:
+    inset 0 0 0 1px rgb(0 0 0 / 0.09),
+    inset 0 1.5px 0 0 rgb(255 255 255 / 0.75),
+    inset 0 0 14px rgb(255 255 255 / 0.1),
     inset 0 0 26px 3px rgb(255 255 255 / 0.2);
 }
 
@@ -623,7 +633,7 @@ input::placeholder {
    animations on, the moving highlight is that piece and the row stays plain. */
 :root[data-glass="true"] .sel-marker,
 :root[data-glass="true"] .result.selected {
-  background: rgb(255 255 255 / 0.08);
+  background: rgb(255 255 255 / 0.1);
   backdrop-filter: brightness(1.12);
   box-shadow:
     inset 0 0 0 1px rgb(255 255 255 / 0.22),
@@ -632,11 +642,53 @@ input::placeholder {
     0 2px 8px -2px rgb(0 0 0 / 0.25);
 }
 
+/* On a light picture a lighter row would not show: it is shaded instead. */
+:root[data-glass="true"][data-ink="dark"] .sel-marker,
+:root[data-glass="true"][data-ink="dark"] .result.selected {
+  background: rgb(0 0 0 / 0.06);
+  backdrop-filter: none;
+  box-shadow:
+    inset 0 0 0 1px rgb(0 0 0 / 0.12),
+    inset 0 1px 0 0 rgb(255 255 255 / 0.55),
+    0 2px 8px -2px rgb(0 0 0 / 0.18);
+}
+
 @media (prefers-reduced-motion: no-preference) {
-  :root[data-glass="true"]:not([data-motion="minimal"]) .result.selected {
+  :root[data-glass="true"][data-ink]:not([data-motion="minimal"]) .result.selected {
     background: transparent;
     backdrop-filter: none;
     box-shadow: none;
+  }
+}
+
+/* Windows' high contrast: a plain panel in the system's own colours. */
+@media (forced-colors: active) {
+  .glass-back,
+  .glass-tint {
+    display: none !important;
+  }
+
+  :root[data-glass="true"] .panel,
+  :root[data-acrylic="true"] .panel {
+    background: Canvas;
+    border: 1px solid CanvasText;
+  }
+
+  .sel-marker {
+    display: none !important;
+  }
+
+  .result.selected {
+    forced-color-adjust: none;
+    background: Highlight !important;
+    color: HighlightText;
+  }
+
+  .result.selected .title,
+  .result.selected .subtitle,
+  .result.selected .chevron {
+    color: HighlightText;
+    text-shadow: none;
   }
 }
 

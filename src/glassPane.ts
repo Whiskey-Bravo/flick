@@ -2,11 +2,11 @@
 // bar, softened once per picture, then bent at the panel's rim and at the
 // selected row's by one shader. Per frame only a few numbers change, so an
 // animating list costs next to nothing. The maths is `lensShift` in glass.ts.
-import { BLUR, GLASS_INDEX, LENS_EDGE, LENS_SHIFT, LENS_SPREAD, ROW_EDGE, ROW_SHIFT, ROW_SPREAD, type Box } from "./glass";
+import { BLUR, GLASS_INDEX, HOLD_DOWN, HOLD_UP, SATURATION, LENS_EDGE, LENS_SHIFT, LENS_SPREAD, ROW_EDGE, ROW_SHIFT, ROW_SPREAD, type Box } from "./glass";
 
 // Pixels as the back end hands them over, top row first or last.
 export type Picture = { width: number; height: number; bytes: Uint8Array; format: "bgr" | "bgra"; bottomFirst: boolean };
-export type Scene = { panel: { w: number; h: number; radius: number }; row: Box & { radius: number } };
+export type Scene = { darkInk: boolean; panel: { w: number; h: number; radius: number }; row: Box & { radius: number } };
 
 // The pane's size and its place in the bar window (CSS px): the window's
 // 680 x 460 minus the room kept for the shadow (styles.css).
@@ -65,6 +65,7 @@ uniform float paneHeight;
 uniform vec3 panel;        // width, height, corner radius
 uniform vec4 row;          // x, y, width, height
 uniform float rowRadius;
+uniform bool darkInk;
 out vec4 color;
 
 float deviation(float t) {
@@ -97,6 +98,20 @@ vec2 lens(vec2 p, vec4 box, float radius, float edge, float shift) {
   return -sign(c) * n * (deviation(t) / deviation(1.0)) * shift * fit;
 }
 
+const vec3 LUMA = vec3(0.299, 0.587, 0.114);
+
+// The same as held() in glass.ts.
+vec3 readable(vec3 c) {
+  float y = dot(c, LUMA);
+  if (darkInk) {
+    float up = ${float(HOLD_UP.from)} - ${float(HOLD_UP.room)} * (1.0 - exp(-max(${float(HOLD_UP.from)} - y, 0.0) / ${float(HOLD_UP.room)}));
+    c += max(up - y, 0.0);
+  } else if (y > ${float(HOLD_DOWN.from)}) {
+    c *= (${float(HOLD_DOWN.from)} + ${float(HOLD_DOWN.room)} * (1.0 - exp(-(y - ${float(HOLD_DOWN.from)}) / ${float(HOLD_DOWN.room)}))) / y;
+  }
+  return clamp(mix(vec3(dot(c, LUMA)), c, ${float(SATURATION)}), 0.0, 1.0);
+}
+
 // The panel's glass, looked at through the row's.
 float seen(vec2 p, vec2 rowShift, int channel, float rowShare, float share) {
   vec2 q = p + rowShift * rowShare;
@@ -110,11 +125,10 @@ void main() {
   vec2 rowShift = lens(p, row, rowRadius, ${float(ROW_EDGE)}, ${float(ROW_SHIFT)});
   const vec3 share = ${vec3(LENS_SPREAD)};
   const vec3 rowShare = ${vec3(ROW_SPREAD)};
-  color = vec4(
+  color = vec4(readable(vec3(
     seen(p, rowShift, 0, rowShare.r, share.r),
     seen(p, rowShift, 1, rowShare.g, share.g),
-    seen(p, rowShift, 2, rowShare.b, share.b),
-    1.0);
+    seen(p, rowShift, 2, rowShare.b, share.b))), 1.0);
 }`;
 
 type Program = { use: () => void; at: (name: string) => WebGLUniformLocation | null };
@@ -239,6 +253,7 @@ export class GlassPane {
     gl.uniform3f(this.bend.at("panel"), panel.w, panel.h, panel.radius);
     gl.uniform4f(this.bend.at("row"), row.x, row.y, row.w, row.h);
     gl.uniform1f(this.bend.at("rowRadius"), row.radius);
+    gl.uniform1i(this.bend.at("darkInk"), scene.darkInk ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
   }
 }

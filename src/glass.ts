@@ -19,11 +19,11 @@ export const GLASS_INDEX = 1.5;
 // Glass splits light a little: red bends most at the rim and blue least, so
 // edges in the picture get a thin colour fringe there. Each channel's share
 // of the shift.
-export const LENS_SPREAD: [number, number, number] = [1.25, 1, 0.78];
-export const ROW_SPREAD: [number, number, number] = [1.25, 1, 0.8];
+export const LENS_SPREAD: [number, number, number] = [1.18, 1, 0.85];
+export const ROW_SPREAD: [number, number, number] = [1.17, 1, 0.86];
 
 // How soft the picture is (the blur's standard deviation, CSS px).
-export const BLUR = 4;
+export const BLUR = 5.5;
 
 // How far light is bent through the rounded edge at `t` (0 where the band
 // starts inside, 1 at the rim), as a share of the bend at the rim. The edge's
@@ -100,6 +100,20 @@ export function bmpPixels(file: ArrayBuffer): { width: number; height: number; b
   const size = Math.ceil((width * 3) / 4) * 4 * height;
   return at + size <= file.byteLength ? { width, height, bytes: new Uint8Array(file, at, size) } : null;
 }
+
+// How bright a place of the picture is drawn, for its brightness `y` (0 to 1),
+// so that the text on it stays readable: under white ink bright places are
+// held down, under dark ink dark ones are held up. Places that are fine
+// already stay as they are, and a brighter place never ends up darker than
+// another: shapes stay.
+export const HOLD_DOWN = { from: 0.24, room: 0.5 };
+export const HOLD_UP = { from: 0.78, room: 0.24 };
+export function held(y: number, darkInk: boolean): number {
+  if (darkInk) return y >= HOLD_UP.from ? y : HOLD_UP.from - HOLD_UP.room * (1 - Math.exp(-(HOLD_UP.from - y) / HOLD_UP.room));
+  return y <= HOLD_DOWN.from ? y : HOLD_DOWN.from + HOLD_DOWN.room * (1 - Math.exp(-(y - HOLD_DOWN.from) / HOLD_DOWN.room));
+}
+// A little more colour, for what the blur and `held` take away.
+export const SATURATION = 1.1;
 
 // Whether a picture is light enough that dark text reads better on it.
 // `mean` is its average brightness, 0 (black) to 255 (white).

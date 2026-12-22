@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, inkIsDark, lensFit, lensShift, refraction } from "./glass";
+import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, held, inkIsDark, lensFit, lensShift, refraction } from "./glass";
 
 describe("glass", () => {
   const box = { x: 0, y: 0, w: 656, h: 430 };
@@ -80,6 +80,16 @@ describe("glass", () => {
     expect(bmpPixels(new ArrayBuffer(0))).toBeNull();
     view.setUint16(28, 32, true);
     expect(bmpPixels(file)).toBeNull();
+  });
+
+  it("holds bright places down under white ink and dark ones up under dark ink", () => {
+    expect([held(0, false), held(0.2, false), held(0.9, true), held(1, true)]).toEqual([0, 0.2, 0.9, 1]);
+    // Never brighter (or darker) than leaves the text readable, and in the same order as before.
+    expect(held(1, false)).toBeLessThan(0.65);
+    expect(held(0, true)).toBeGreaterThan(0.54);
+    for (const ink of [false, true]) {
+      for (let y = 0.02; y <= 1; y += 0.02) expect(held(y, ink)).toBeGreaterThan(held(y - 0.02, ink));
+    }
   });
 
   it("writes in dark ink only on a light picture", () => {

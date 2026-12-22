@@ -86,12 +86,16 @@ panel.append(...glassLayers, row, errorLine, listWrap, qrPanel, menuEl);
 // the theme's text colour and shown as data URLs, made once per theme.
 const svgs = import.meta.glob<string>("./icons/*.svg", { eager: true, query: "?raw", import: "default" });
 let iconInk = DARK.text;
+// Glass: the pin's star in the accent colour, which suits what is behind it.
+let starInk: string | null = null;
+const STAR = /#7f77dd/gi;
 const svgUrls = new Map<string, string>();
 const svgUrl = (name: string): string => {
   let url = svgUrls.get(name);
   if (url === undefined) {
     const raw = svgs[`./icons/${name}.svg`] ?? svgs["./icons/file.svg"];
-    url = svgDataUrl(themedSvg(raw, iconInk));
+    const themed = themedSvg(raw, iconInk);
+    url = svgDataUrl(name === "star" && starInk ? themed.replace(STAR, starInk) : themed);
     svgUrls.set(name, url);
   }
   return url;
@@ -200,7 +204,7 @@ function drawGlass(): boolean {
   const key = [window.devicePixelRatio, w, h, at.x.toFixed(2), at.y.toFixed(2), at.w.toFixed(2), at.h.toFixed(2)].join();
   if (key === glassDrawn) return false;
   glassDrawn = key;
-  pane.draw({ panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
+  pane.draw({ darkInk, panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
   return true;
 }
 // Draws now and keeps up with whatever is animating (springs or CSS alike)
@@ -925,8 +929,11 @@ let darkInk = false;
 const paint = () => {
   const colors = appearance.glass && darkInk ? GLASS_DARK_INK : appearance.colors;
   applyAppearance(appearance, colors, document.documentElement);
-  if (colors.text !== iconInk) {
+  document.documentElement.dataset.ink = appearance.glass && darkInk ? "dark" : "light";
+  const star = appearance.glass ? colors.accent : null;
+  if (colors.text !== iconInk || star !== starInk) {
     iconInk = colors.text;
+    starInk = star;
     svgUrls.clear();
     drawn.clear();
   }
