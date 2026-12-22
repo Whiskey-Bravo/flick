@@ -131,8 +131,8 @@ pub struct WindowList {
     snap: RwLock<Vec<WinInfo>>,
     /// AppUserModelID per listed window, read with the list.
     aumids: RwLock<HashMap<isize, String>>,
-    /// The running processes, read with the list.
-    procs: RwLock<Vec<ProcInfo>>,
+    /// The running processes, once something asked for them since the last refresh.
+    procs: Mutex<Option<Vec<ProcInfo>>>,
 }
 
 impl WindowList {
@@ -141,7 +141,7 @@ impl WindowList {
             ops,
             snap: RwLock::new(Vec::new()),
             aumids: RwLock::new(HashMap::new()),
-            procs: RwLock::new(Vec::new()),
+            procs: Mutex::new(None),
         })
     }
 
@@ -151,12 +151,13 @@ impl WindowList {
             fresh.iter().filter_map(|w| self.ops.aumid(w.hwnd).map(|a| (w.hwnd, a))).collect();
         *self.snap.write().unwrap_or_else(|e| e.into_inner()) = fresh;
         *self.aumids.write().unwrap_or_else(|e| e.into_inner()) = aumids;
-        *self.procs.write().unwrap_or_else(|e| e.into_inner()) = self.ops.processes();
+        *self.procs.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// The processes found by the last refresh.
+    /// The running processes, read at the first call after a refresh: only
+    /// `kill` needs them, and looking at each one is too much for every open.
     pub fn processes(&self) -> Vec<ProcInfo> {
-        self.procs.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.procs.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(|| self.ops.processes()).clone()
     }
 
     /// The AppUserModelID found for `hwnd` by the last refresh. Memory only.

@@ -6,6 +6,8 @@
 //! copy is deleted afterwards. Firefox's own files are only ever read.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bookmark {
@@ -138,8 +140,37 @@ pub trait BookmarkSource: Send + Sync {
     fn read(&self) -> Result<Vec<Bookmark>, String>;
 }
 
-/// The default Firefox profile of this user.
-pub struct Firefox;
+/// The size and time of `places.sqlite` and its log: any change to the
+/// bookmarks changes them. `None` when the database cannot be looked at.
+type Stamp = (PathBuf, (u64, SystemTime), Option<(u64, SystemTime)>);
+
+fn stamp(profile: &Path) -> Option<Stamp> {
+    let look = |name: &str| std::fs::metadata(profile.join(name)).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    Some((profile.to_path_buf(), look("places.sqlite")?, look("places.sqlite-wal")))
+}
+
+/// The default Firefox profile of this user, with what the last read found:
+/// the database (tens of MB) is copied again only when it has changed.
+#[derive(Default)]
+pub struct Firefox {
+    last: Mutex<Option<(Stamp, Vec<Bookmark>)>>,
+}
+
+impl Firefox {
+    fn read_changed(&self, profile: &Path, temp_dir: &Path) -> Result<Vec<Bookmark>, String> {
+        // Looked at before the copy: a change during it counts as new next time.
+        let now = stamp(profile);
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let (Some(now), Some((then, found))) = (&now, &*last) {
+            if now == then {
+                return Ok(found.clone());
+            }
+        }
+        let found = read_places(profile, temp_dir)?;
+        *last = now.map(|s| (s, found.clone()));
+        Ok(found)
+    }
+}
 
 impl BookmarkSource for Firefox {
     fn read(&self) -> Result<Vec<Bookmark>, String> {
@@ -147,7 +178,7 @@ impl BookmarkSource for Firefox {
         let firefox_dir = PathBuf::from(appdata).join("Mozilla").join("Firefox");
         let Ok(ini) = std::fs::read_to_string(firefox_dir.join("profiles.ini")) else { return Ok(vec![]) };
         match default_profile(&ini, &firefox_dir) {
-            Some(profile) => read_places(&profile, &std::env::temp_dir()),
+            Some(profile) => self.read_changed(&profile, &std::env::temp_dir()),
             None => Ok(vec![]),
         }
     }
@@ -157,6 +188,30 @@ impl BookmarkSource for Firefox {
 mod tests {
     use super::*;
     use rusqlite::Connection;
+
+    #[test]
+    fn an_unchanged_database_is_not_copied_again() {
+        let profile = tempfile::tempdir().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let db = profile.path().join("places.sqlite");
+        let add = |id: i64, title: &str| {
+            let c = Connection::open(&db).unwrap();
+            c.execute_batch("CREATE TABLE IF NOT EXISTS moz_places (id INTEGER, url TEXT); CREATE TABLE IF NOT EXISTS moz_bookmarks (type INTEGER, fk INTEGER, title TEXT, lastModified INTEGER);").unwrap();
+            c.execute("INSERT INTO moz_places VALUES (?1, ?2)", (id, format!("https://{id}.example"))).unwrap();
+            c.execute("INSERT INTO moz_bookmarks VALUES (1, ?1, ?2, ?1)", (id, title)).unwrap();
+        };
+        add(1, "one");
+        let firefox = Firefox::default();
+        assert_eq!(firefox.read_changed(profile.path(), temp.path()).unwrap().len(), 1);
+        // A copy could not even be written now: the kept list answers.
+        let nowhere = temp.path().join("gone");
+        assert_eq!(firefox.read_changed(profile.path(), &nowhere).unwrap()[0].title, "one");
+        // Changed: read again, and a failure is not hidden behind the old list.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        add(2, "two");
+        assert!(firefox.read_changed(profile.path(), &nowhere).is_err());
+        assert_eq!(firefox.read_changed(profile.path(), temp.path()).unwrap().len(), 2);
+    }
 
     #[test]
     fn profile_from_install_section_wins() {
@@ -274,7 +329,7 @@ mod tests {
     #[test]
     #[ignore = "reads the real Firefox profile through a copy; run by hand"]
     fn real_bookmarks_count() {
-        match Firefox.read() {
+        match Firefox::default().read() {
             Ok(list) => println!("bookmarks: {}", list.len()),
             Err(e) => println!("error: {e}"),
         }

@@ -313,7 +313,7 @@ impl Extras {
     ) -> Self {
         let sources = ExtraSources {
             games: Arc::new(SystemGames),
-            bookmarks: Arc::new(Firefox),
+            bookmarks: Arc::new(Firefox::default()),
             clipboard: Arc::new(WindowsClipboard),
             fetch: Arc::new(net::WinHttp),
             bt: Arc::new(KsBtAudio),

@@ -50,25 +50,35 @@ impl History {
         Self { state: Mutex::new(State { enabled, data }), save_lock: Mutex::new(()), path }
     }
 
-    pub fn record_search(&self, text: &str) {
-        let text = text.trim();
-        if text.is_empty() {
+    /// A launch (provider and id), the search it came from, or both, in one save.
+    pub fn record(&self, launch: Option<(&str, &str)>, search: Option<&str>) {
+        let search = search.map(str::trim).filter(|s| !s.is_empty());
+        if launch.is_none() && search.is_none() {
             return;
         }
         self.change(|data| {
-            data.searches.retain(|s| s != text);
-            data.searches.insert(0, text.to_string());
-            data.searches.truncate(MAX_SEARCHES);
+            if let Some((provider, id)) = launch {
+                let r = Recent { provider: provider.into(), id: id.into() };
+                data.recents.retain(|x| *x != r);
+                data.recents.insert(0, r);
+                data.recents.truncate(MAX_RECENTS);
+            }
+            if let Some(text) = search {
+                data.searches.retain(|s| s != text);
+                data.searches.insert(0, text.to_string());
+                data.searches.truncate(MAX_SEARCHES);
+            }
         });
     }
 
+    #[cfg(test)]
+    pub fn record_search(&self, text: &str) {
+        self.record(None, Some(text));
+    }
+
+    #[cfg(test)]
     pub fn record_launch(&self, provider: &str, id: &str) {
-        self.change(|data| {
-            let r = Recent { provider: provider.into(), id: id.into() };
-            data.recents.retain(|x| *x != r);
-            data.recents.insert(0, r);
-            data.recents.truncate(MAX_RECENTS);
-        });
+        self.record(Some((provider, id)), None);
     }
 
     /// Newest first.

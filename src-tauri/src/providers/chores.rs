@@ -79,7 +79,11 @@ impl ChoresProvider {
         }
     }
 
-    fn bin_subtitle(&self) -> String {
+    /// `read`: the bin may be read for it, else only what is known is told.
+    fn bin_subtitle(&self, read: bool) -> String {
+        if !read {
+            return self.bin.peek("bin").map_or_else(|| BIN_READING.to_string(), |info| bin_text(&info));
+        }
         let chores = Arc::clone(&self.chores);
         match self.bin.get("bin", move || chores.bin().map_err(|_| ReadError::Denied)) {
             Load::Ready(info) => bin_text(&info),
@@ -92,10 +96,10 @@ impl ChoresProvider {
         at.is_some_and(|at| at.elapsed() < self.cleared_for)
     }
 
-    /// The row for one of the three chores, score 0.
-    fn chore_row(&self, id: &str) -> Option<ResultItem> {
+    /// The row for one of the three chores, score 0; `read` as for the bin's text.
+    fn chore_row(&self, id: &str, read: bool) -> Option<ResultItem> {
         let (title, subtitle, confirm, icon) = match id {
-            EMPTY_BIN => (BIN_TITLE.to_string(), self.bin_subtitle(), true, "builtin:bin"),
+            EMPTY_BIN => (BIN_TITLE.to_string(), self.bin_subtitle(read), true, "builtin:bin"),
             FLUSH_DNS => {
                 let title = if self.cleared() { FLUSH_DONE } else { FLUSH_TITLE };
                 (title.to_string(), FLUSH_SUBTITLE.to_string(), false, "builtin:network")
@@ -223,7 +227,9 @@ impl Provider for ChoresProvider {
             .iter()
             .filter_map(|(id, words)| {
                 let best = words.iter().filter_map(|w| fuzzy::score(text, w)).max()?;
-                let mut row = self.chore_row(id)?;
+                // One or two letters match some word of nearly every chore:
+                // no reason to read the bin (and to search twice) for that.
+                let mut row = self.chore_row(id, text.chars().count() > 2)?;
                 // Like power actions: an app matching the same text ranks first.
                 row.score = best.saturating_sub(POWER_PENALTY).max(1);
                 Some(row)
@@ -292,7 +298,7 @@ impl Provider for ChoresProvider {
 
     /// The three chores can be pinned or given a hotkey; drive rows cannot.
     fn item(&self, id: &str) -> Option<ResultItem> {
-        self.chore_row(id)
+        self.chore_row(id, true)
     }
 
     fn claims(&self, text: &str) -> bool {
@@ -376,6 +382,21 @@ mod tests {
         for text in ["empty recycle bin", "recycle bin", "empty trash"] {
             assert_eq!(row(&t, text, EMPTY_BIN).title, "Empty Recycle Bin", "{text}");
         }
+    }
+
+    #[test]
+    fn one_or_two_letters_do_not_read_the_bin() {
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = reads.clone();
+        let p = ChoresProvider::new(Arc::new(FakeChores::default()), Arc::new(move || {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+        for text in ["e", "b", "re", "tr"] {
+            assert!(p.query(&q(text)).iter().any(|r| r.id == EMPTY_BIN), "{text}");
+        }
+        assert!(!p.bin.reading("bin") && p.bin.peek("bin").is_none());
+        p.query(&q("recycle"));
+        assert!(p.bin.reading("bin") || p.bin.peek("bin").is_some());
     }
 
     #[test]

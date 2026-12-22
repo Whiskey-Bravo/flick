@@ -63,6 +63,8 @@ fn alias_score(score: u32) -> u32 {
     score.saturating_sub(if score >= 1000 { EXACT_ALIAS_PENALTY } else { ALIAS_PENALTY })
 }
 
+/// How long the refresh of an opening waits for the bar to be drawn.
+const AFTER_OPENING: Duration = Duration::from_millis(1500);
 /// The bar opening re-reads what may have changed when the last read is older than this.
 pub const SHOW_REFRESH_AGE: Duration = Duration::from_secs(60);
 /// With the Start-menu folders watched, a full refresh still runs when the bar
@@ -515,7 +517,11 @@ impl AppsProvider {
     /// telling, and this bounds how stale the shortcuts can get.
     pub fn refresh_on_show(self: &Arc<Self>) {
         if let Some((_, job)) = self.show_job() {
-            std::thread::spawn(job);
+            std::thread::spawn(move || {
+                // Not while the bar opens: listing takes a good part of a second.
+                std::thread::sleep(AFTER_OPENING);
+                job();
+            });
         }
     }
 

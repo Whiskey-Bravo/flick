@@ -610,12 +610,8 @@ impl Engine {
             // Rows built from typed text (shortcut arguments) cannot be rebuilt: never saved.
             if let Some(item) = p.item(id) {
                 // A confirm row in the empty bar would arm on a habitual Enter.
-                if !item.confirm {
-                    self.history.record_launch(provider, id);
-                }
-                if self.searchable(text, scope) {
-                    self.history.record_search(text);
-                }
+                let launch = (!item.confirm).then_some((provider, id));
+                self.history.record(launch, self.searchable(text, scope).then_some(text));
             }
         }
         Ok(outcome)

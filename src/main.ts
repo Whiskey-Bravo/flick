@@ -307,8 +307,42 @@ function moveTo(y: number, rows: number) {
   paintSprings();
 }
 
+// Played once: a row that is moved later must not fade in again.
+list.addEventListener("animationend", (e) => (e.target as Element).classList.remove("fresh"));
+
 // Rows on screen at the last render, so only rows that are new fade in.
 let paintedKeys = new Set<string>();
+// The rows' elements by key, each with what it was drawn from: a row that
+// looks the same keeps its element, and with it its icon and its animation.
+let drawn = new Map<string, { li: HTMLLIElement; from: string }>();
+
+function renderRows(rows: Row[]) {
+  const next: typeof drawn = new Map();
+  rows.forEach((item, i) => {
+    const index = state.top + i;
+    const armed = state.armed === item.id ? state.armedAction ?? "enter" : "";
+    const renaming = state.rename?.item.provider === item.provider && state.rename.item.id === item.id;
+    const from = JSON.stringify([item, armed, renaming]);
+    const old = drawn.get(item.key);
+    let li: HTMLLIElement;
+    if (old?.from === from) {
+      li = old.li;
+      li.dataset.index = String(index);
+      li.classList.toggle("selected", index === state.selected && highlighted(state));
+    } else {
+      li = renderItem(item, index, !paintedKeys.has(item.key));
+    }
+    next.set(item.key, { li, from });
+    // Only what is out of place moves: putting an element back in restarts its animation.
+    const there = list.children[i];
+    if (there !== li) {
+      if (there && old?.li === there) there.replaceWith(li);
+      else list.insertBefore(li, there ?? null);
+    }
+  });
+  while (list.children.length > rows.length) list.lastElementChild?.remove();
+  drawn = next;
+}
 
 // A small chevron, drawn like the other inline icons: pointing right, turned down when open.
 const CHEVRON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5 10.5 8 6 12.5"/></svg>';
@@ -483,7 +517,7 @@ function render() {
   qrPanel.hidden = !qr;
   if (qr) renderQr(qr);
   listWrap.hidden = rows.length === 0 || !!qr;
-  list.replaceChildren(...rows.map((item, i) => renderItem(item, state.top + i, !paintedKeys.has(item.key))));
+  renderRows(rows);
   paintedKeys = new Set(rows.map((r) => r.key));
   list.style.setProperty("--rows", String(rows.length));
   // 5px: the list's top border and padding. Out of view: parked on the nearest edge.
@@ -529,6 +563,8 @@ function patchLiveRow(item: Item): boolean {
   const title = li?.querySelector(".title");
   const sub = li?.querySelector(".subtitle");
   if (!shown || !title || !sub) return false;
+  const kept = drawn.get(key ?? "");
+  if (kept) kept.from = ""; // no longer what it was drawn from
   title.textContent = shown.title;
   if (state.armed !== shown.id) sub.textContent = shown.subtitle;
   return true;
@@ -828,6 +864,7 @@ const listenFailed = (err: unknown) => dispatch({ type: "failed", message: `Even
 const afterShow = (event: Event) => {
   const handled = performance.now();
   forgetFailedIcons(failedIcons); // a failed icon is asked for again
+  drawn.clear();
   shows++; // drop activation results from before this show
   querySeq++; // drop answers to queries from before this show
   jumpNext = true; // nothing glides in from where it was when the bar closed
@@ -889,6 +926,7 @@ const paint = () => {
   if (colors.text !== iconInk) {
     iconInk = colors.text;
     svgUrls.clear();
+    drawn.clear();
   }
   themeGlass();
   render();
