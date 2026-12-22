@@ -483,6 +483,22 @@ fn name_on_disk(path: &Path) -> Option<String> {
 }
 
 impl Index {
+    /// Whether some root has its whole share of the entries.
+    fn at_limit(&self, roots: &[PathBuf], limits: &Limits) -> bool {
+        let share = limits.max_entries / roots.len().max(1);
+        // Almost always settled by the total; else counted per root.
+        self.len() >= share && {
+            let root_of: Vec<Option<usize>> = self.dirs.iter().map(|d| roots.iter().position(|r| d.starts_with(r))).collect();
+            let mut held = vec![0; roots.len()];
+            for s in &self.slots {
+                if let Some(root) = root_of[s.parent as usize] {
+                    held[root] += 1;
+                }
+            }
+            held.iter().any(|&n| n >= share)
+        }
+    }
+
     /// The index after the changes at `changes`, each looked up on the disk as
     /// it is now, so the order and kind of the events behind them do not
     /// matter. The flag says that the name itself came, went or was renamed: a
@@ -494,8 +510,9 @@ impl Index {
     /// entries come last).
     pub fn updated(&self, changes: &HashMap<PathBuf, bool>, roots: &[PathBuf], profile: Option<&Path>, limits: &Limits) -> Updated {
         // At its limit, what is in the index depends on the walk's order.
-        if roots.is_empty() || self.len() >= limits.max_entries / roots.len() {
-            return Updated::Rescan;
+        if self.at_limit(roots, limits) {
+            // A write changes no name: the hourly scan is soon enough for what it may have shown or hidden.
+            return if changes.values().any(|&named| named) { Updated::Rescan } else { Updated::Same };
         }
         let dir_keys: Vec<String> = self.dirs.iter().map(|d| key(d)).collect();
         let dir_ids: HashMap<&str, u32> = dir_keys.iter().enumerate().map(|(i, k)| (k.as_str(), i as u32)).collect();
@@ -621,7 +638,7 @@ impl Index {
                 walk(&mut out, id, level + 1, shift, limits);
             }
         }
-        if out.len() >= limits.max_entries / roots.len() {
+        if out.at_limit(roots, limits) {
             return Updated::Rescan;
         }
         out.trim();
@@ -718,6 +735,20 @@ mod tests {
         let tight = Limits { max_entries: 1, ..LIMITS };
         let changes = HashMap::from([(root.join("a.txt"), true)]);
         assert!(matches!(ix.updated(&changes, &[root.to_path_buf()], None, &tight), Updated::Rescan), "at the limit");
+        let written = HashMap::from([(root.join("a.txt"), false)]);
+        assert!(matches!(ix.updated(&written, &[root.to_path_buf()], None, &tight), Updated::Same), "a write asks for no scan");
+        // Two roots, each under its own share though together they hold more than one.
+        let roots = [root.join("one"), root.join("two")];
+        for r in &roots {
+            std::fs::create_dir(r).unwrap();
+            std::fs::write(r.join("x.txt"), "").unwrap();
+            std::fs::write(r.join("y.txt"), "").unwrap();
+        }
+        let two = Limits { max_entries: 8, ..LIMITS };
+        let ix = scan_index(&roots, None, two.max_entries, two.max_depth, two.max_per_folder, Sizes::default());
+        std::fs::remove_file(roots[0].join("x.txt")).unwrap();
+        let changes = HashMap::from([(roots[0].join("x.txt"), true)]);
+        assert_eq!(expect_new(ix.updated(&changes, &roots, None, &two)).len(), 3);
     }
 
     #[test]
@@ -780,7 +811,7 @@ mod tests {
                         _ => {}
                     }
                 }
-                match ix.updated(&changes, &[root.clone()], Some(&root), &LIMITS) {
+                match ix.updated(&changes, std::slice::from_ref(&root), Some(&root), &LIMITS) {
                     Updated::New(new) => ix = new,
                     Updated::Same => {}
                     Updated::Rescan => panic!("seed {seed}, batch {batch}: gave up"),

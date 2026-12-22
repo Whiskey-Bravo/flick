@@ -46,6 +46,10 @@ const QUIET: Duration = Duration::from_secs(2);
 const MAX_WAIT: Duration = Duration::from_secs(10);
 /// More changed paths than this in one burst are settled by a full scan.
 const MAX_PATCHED: usize = 2000;
+/// After this many created, removed or renamed paths in one burst a full scan
+/// follows as well: so many events can overflow the watcher's buffer, and
+/// Windows then drops some without a word.
+const SURE_WITHOUT_SCAN: usize = 50;
 /// Watcher-triggered full scans start at least this long apart...
 const MIN_RESCAN_GAP: Duration = Duration::from_secs(30);
 /// ...and at least this many times the duration of the last full scan.
@@ -278,6 +282,11 @@ struct Changes {
 }
 
 impl Changes {
+    /// Whether some changes of the same burst may never have been reported.
+    fn may_be_incomplete(&self) -> bool {
+        self.paths.values().filter(|&&named| named).count() > SURE_WITHOUT_SCAN
+    }
+
     fn add(&mut self, more: Changes) {
         for (path, named) in more.paths {
             *self.paths.entry(path).or_default() |= named;
@@ -521,7 +530,8 @@ pub struct FilesProvider {
     /// For the Copy path action.
     clipboard: Arc<dyn Clipboard>,
     ops: Arc<dyn FileOps>,
-    index: RwLock<Index>,
+    /// Shared, so that work that touches the disk need not hold the lock.
+    index: RwLock<Arc<Index>>,
     /// Decides which rows offer the cloud actions.
     cloud: Arc<CloudRoots>,
     roots: Arc<Mutex<Vec<PathBuf>>>,
@@ -607,7 +617,7 @@ impl FilesProvider {
             launcher,
             clipboard,
             ops,
-            index: RwLock::new(index),
+            index: RwLock::new(Arc::new(index)),
             cloud: Arc::clone(cloud_roots::shared()),
             roots: Arc::new(Mutex::new(normalize_roots(default_roots()))),
             moves: Mutex::new(Vec::new()),
@@ -781,11 +791,12 @@ impl FilesProvider {
         let settled = loop {
             let epoch = self.epoch.load(Ordering::SeqCst);
             let generation = self.generation.load(Ordering::SeqCst);
-            let updated = self.index.read().unwrap_or_else(|e| e.into_inner()).updated(changes, &self.roots(), self.home.as_deref(), &limits);
+            let current = self.index.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let updated = current.updated(changes, &self.roots(), self.home.as_deref(), &limits);
             let fresh = match updated {
                 Updated::Same => break true,
                 Updated::Rescan => break false,
-                Updated::New(index) => index,
+                Updated::New(index) => Arc::new(index),
             };
             let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             // Other roots meanwhile: their scan is on its way.
@@ -843,7 +854,7 @@ impl FilesProvider {
             // Measured under the write lock only when timing is on (it walks every folder).
             let measured = timing::enabled().then(|| (fresh.len(), fresh.memory()));
             if self.generation.load(Ordering::SeqCst) == generation {
-                let old = std::mem::replace(&mut *index, fresh);
+                let old = std::mem::replace(&mut *index, Arc::new(fresh));
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 self.scanned.store(true, Ordering::SeqCst);
                 drop(index);
@@ -918,7 +929,7 @@ impl FilesProvider {
                     return;
                 }
                 let Some(p) = weak.upgrade() else { return };
-                if !changes.rescan && p.apply(&changes.paths) {
+                if !changes.rescan && p.apply(&changes.paths) && !changes.may_be_incomplete() {
                     continue;
                 }
                 p.watch_state.dirty.store(true, Ordering::SeqCst);
@@ -1152,7 +1163,7 @@ impl Provider for FilesProvider {
             let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
             // A scan that swapped in meanwhile is newer than what this was built from.
             if self.epoch.load(Ordering::SeqCst) == epoch {
-                let before = std::mem::replace(&mut *index, patched);
+                let before = std::mem::replace(&mut *index, Arc::new(patched));
                 self.epoch.fetch_add(1, Ordering::SeqCst);
                 drop(index);
                 drop(before); // freed outside the lock
@@ -2006,6 +2017,11 @@ mod tests {
             c.add(one(&i.to_string(), true));
         }
         assert!(c.rescan && c.paths.len() <= 1, "nothing piles up once a scan is due");
+        // A middling burst is applied, and scanned after: some of it may have been lost.
+        let burst = |n: usize, named| Changes { paths: (0..n).map(|i| (PathBuf::from(i.to_string()), named)).collect(), rescan: false };
+        assert!(!burst(SURE_WITHOUT_SCAN, true).may_be_incomplete());
+        assert!(burst(SURE_WITHOUT_SCAN + 1, true).may_be_incomplete());
+        assert!(!burst(SURE_WITHOUT_SCAN * 4, false).may_be_incomplete(), "writes alone lose no names");
     }
 
     #[test]
@@ -2023,7 +2039,7 @@ mod tests {
             let (p, root, old) = (p.clone(), root.clone(), old.clone());
             std::thread::spawn(move || {
                 p.refresh_using(|_, _| {
-                    let listed = scan_index(&[root.clone()], None, MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, Sizes::default());
+                    let listed = scan_index(std::slice::from_ref(&root), None, MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, Sizes::default());
                     touch(&old);
                     tx.send(()).unwrap();
                     std::thread::sleep(Duration::from_millis(150));

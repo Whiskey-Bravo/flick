@@ -197,7 +197,7 @@ function drawGlass(): boolean {
   // The moving highlight, or the selected row itself when animations are off.
   const piece = marker.offsetWidth > 0 ? marker : list.querySelector(".result.selected");
   const at = piece ? boxWithin(boxOf(panel), w, boxOf(piece)) : { x: 0, y: 0, w: 0, h: 0 };
-  const key = [w, h, at.x.toFixed(2), at.y.toFixed(2), at.w.toFixed(2), at.h.toFixed(2)].join();
+  const key = [window.devicePixelRatio, w, h, at.x.toFixed(2), at.y.toFixed(2), at.w.toFixed(2), at.h.toFixed(2)].join();
   if (key === glassDrawn) return false;
   glassDrawn = key;
   pane.draw({ panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
@@ -216,6 +216,8 @@ function glassStep() {
   glassFrame = glassStill < 12 ? requestAnimationFrame(glassStep) : 0;
 }
 new ResizeObserver(followGlass).observe(panel);
+// Another scale (a setting, another monitor) needs a sharper or smaller drawing.
+window.addEventListener("resize", followGlass);
 function themeGlass() {
   if (!glassOn()) return;
   if (!pane) {

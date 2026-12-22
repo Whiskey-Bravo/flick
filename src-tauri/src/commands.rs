@@ -173,7 +173,7 @@ pub async fn activate(
         .and_then(|r| r);
     log_outcome(&name, "open", &result);
     if departure.finished() {
-        let (result, after, notice) = settle_late(result, pressed.elapsed());
+        let (result, after, notice) = settle_late(result, pressed.elapsed(), window::shows() != started);
         if let (Some(error), Some(notifier)) = (notice, app.try_state::<Arc<dyn Notifier>>()) {
             let title = state.engine.item(&name, &row).map_or(row, |i| i.title);
             let notifier = notifier.inner().clone();
@@ -224,10 +224,11 @@ impl Departure {
 
 /// What is left to do for a launch that ended `took` after Enter, with the
 /// bar gone already: nothing, bring it back, or (`Some`) notify with a text.
-fn settle_late(result: Result<Outcome, String>, took: Duration) -> (Result<Outcome, String>, After, Option<String>) {
+/// `reopened`: the bar was opened again meanwhile, and is not to be disturbed.
+fn settle_late(result: Result<Outcome, String>, took: Duration, reopened: bool) -> (Result<Outcome, String>, After, Option<String>) {
     match result {
         Err(e) if e == launch::CANCELLED => (Ok(Outcome::Hide), After::Leave, None),
-        Err(e) if took <= COME_BACK_WITHIN => (Err(e), After::Reveal, None),
+        Err(e) if took <= COME_BACK_WITHIN && !reopened => (Err(e), After::Reveal, None),
         Err(e) => (Ok(Outcome::Hide), After::Leave, Some(e)),
         ok => (ok, After::Leave, None),
     }
@@ -429,10 +430,11 @@ mod tests {
     fn a_launch_that_fails_after_the_bar_left_is_still_told() {
         let s = Duration::from_secs;
         let err = || Err("file not found".to_string());
-        assert_eq!(settle_late(Ok(Outcome::Hide), s(9)), (Ok(Outcome::Hide), After::Leave, None));
-        assert_eq!(settle_late(err(), s(1)), (err(), After::Reveal, None));
-        assert_eq!(settle_late(err(), s(9)), (Ok(Outcome::Hide), After::Leave, Some("file not found".to_string())));
-        assert_eq!(settle_late(Err(launch::CANCELLED.into()), s(1)), (Ok(Outcome::Hide), After::Leave, None));
+        assert_eq!(settle_late(Ok(Outcome::Hide), s(9), false), (Ok(Outcome::Hide), After::Leave, None));
+        assert_eq!(settle_late(err(), s(1), false), (err(), After::Reveal, None));
+        assert_eq!(settle_late(err(), s(1), true), (Ok(Outcome::Hide), After::Leave, Some("file not found".to_string())));
+        assert_eq!(settle_late(err(), s(9), false), (Ok(Outcome::Hide), After::Leave, Some("file not found".to_string())));
+        assert_eq!(settle_late(Err(launch::CANCELLED.into()), s(1), false), (Ok(Outcome::Hide), After::Leave, None));
         // Rows that may answer in the bar keep it until they have.
         for stays in ["shortcuts", "chores", "windows", "update", "answers", "workspaces", "path"] {
             assert!(!only_opens(stays), "{stays}");
