@@ -222,10 +222,15 @@ function glassStep() {
 new ResizeObserver(followGlass).observe(panel);
 // Another scale (a setting, another monitor) needs a sharper or smaller drawing.
 window.addEventListener("resize", followGlass);
+// The shader lights the rims itself; styles.css does it only where the pane is empty.
+function markGlass() {
+  document.documentElement.dataset.lens = String(pane?.drawing ?? false);
+}
 function themeGlass() {
   if (!glassOn()) return;
   if (!pane) {
     pane = new GlassPane(() => {
+      markGlass();
       glassDrawn = "";
       followGlass();
       // A live frame that came while there was nothing to draw it with.
@@ -1001,6 +1006,7 @@ const takeFrame = (): boolean => {
   pane.show({ width, height, bytes, format: "bgra", bottomFirst: false });
   if (!live.drawn) {
     live.drawn = true;
+    markGlass();
     glassDrawn = "";
     followGlass();
   }
@@ -1050,6 +1056,7 @@ const setBackdrop = async (id: number) => {
   document.documentElement.style.setProperty("--backdrop", plain ? `url("${url}")` : "none");
   if (id === 0 || !pane?.works) {
     pane?.show(null);
+    markGlass();
     return;
   }
   const file = await fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null);
@@ -1057,6 +1064,7 @@ const setBackdrop = async (id: number) => {
   if (backdropId !== id || live?.drawn) return;
   const picture = file && bmpPixels(file);
   pane.show(picture ? { ...picture, format: "bgr", bottomFirst: true } : null);
+  markGlass();
   glassDrawn = "";
   followGlass();
 };

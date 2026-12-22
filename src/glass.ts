@@ -7,8 +7,8 @@
 // How far in from the rim the bending reaches, and the largest shift (CSS px),
 // reached only at the rim itself: the edge is a rounded slab of glass (see
 // `refraction`), so inside the band the picture barely moves.
-export const LENS_EDGE = 56;
-export const LENS_SHIFT = 40;
+export const LENS_EDGE = 44;
+export const LENS_SHIFT = 52;
 // The selected row is a small piece of glass of its own, with a thinner edge.
 export const ROW_EDGE = 14;
 export const ROW_SHIFT = 11;
@@ -19,11 +19,20 @@ export const GLASS_INDEX = 1.5;
 // Glass splits light a little: red bends most at the rim and blue least, so
 // edges in the picture get a thin colour fringe there. Each channel's share
 // of the shift.
-export const LENS_SPREAD: [number, number, number] = [1.18, 1, 0.85];
-export const ROW_SPREAD: [number, number, number] = [1.17, 1, 0.86];
+export const LENS_SPREAD: [number, number, number] = [1.07, 1, 0.94];
+export const ROW_SPREAD: [number, number, number] = [1.1, 1, 0.91];
 
-// How soft the picture is (the blur's standard deviation, CSS px).
+// How soft the picture is (the blur's standard deviation, CSS px): under the
+// text, and at the rim, where the bend is to be seen; from the one to the
+// other within CLEAR px of the rim.
 export const BLUR = 5.5;
+export const RIM_BLUR = 1.3;
+export const CLEAR = 18;
+
+// The tint over the picture for the text, and how strong the light on the
+// rim is. It comes from the upper left.
+export const VEIL = 0.22;
+export const LIGHT = 1.1;
 
 // How far light is bent through the rounded edge at `t` (0 where the band
 // starts inside, 1 at the rim), as a share of the bend at the rim. The edge's

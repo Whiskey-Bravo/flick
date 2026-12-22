@@ -130,7 +130,8 @@ body {
   filter: blur(5.5px);
 }
 
-/* A veil in the theme's background colour for the text (dark under white
+/* Only where the canvas is empty (`data-lens`, main.ts): it draws all this itself.
+   A veil in the theme's background colour for the text (dark under white
    text, white under dark text), a sheen that is brightest along the top, and
    the lit rim: bright along the top edge, fainter below. The light is always
    white, whatever the text colour. */
@@ -659,6 +660,19 @@ input::placeholder {
     backdrop-filter: none;
     box-shadow: none;
   }
+}
+
+/* The canvas draws the row's glass too. */
+:root[data-glass="true"][data-lens="true"] .glass-tint {
+  background: none;
+  box-shadow: none;
+}
+
+:root[data-glass="true"][data-lens="true"][data-ink] .sel-marker,
+:root[data-glass="true"][data-lens="true"][data-ink] .result.selected {
+  background: none;
+  backdrop-filter: none;
+  box-shadow: none;
 }
 
 /* Windows' high contrast: a plain panel in the system's own colours. */
