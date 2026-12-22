@@ -100,7 +100,7 @@ struct Tree {
 }
 
 impl Tree {
-    fn new(dxgi: &IDXGIDevice, hwnd: HWND, swap: &IDXGISwapChain1, blur: f32) -> Result<Tree> {
+    fn new(dxgi: &IDXGIDevice, hwnd: HWND, swap: &IDXGISwapChain1, blur: Option<f32>) -> Result<Tree> {
         // SAFETY: plain creation calls on live objects.
         unsafe {
             let device: IDCompositionDesktopDevice = DCompositionCreateDevice3(dxgi)?;
@@ -109,7 +109,7 @@ impl Tree {
             let root = device.CreateVisual()?;
             let glass = device.CreateVisual()?;
             glass.SetContent(swap)?;
-            let behind = Behind::new(&device, hwnd, blur).ok();
+            let behind = blur.and_then(|blur| Behind::new(&device, hwnd, blur).ok());
             // With no sibling named, `false` puts a visual over all others.
             if let Some(behind) = &behind {
                 root.AddVisual(&behind.shape, false, None)?;
@@ -458,8 +458,8 @@ fn constants(device: &ID3D11Device, size: usize) -> Result<ID3D11Buffer> {
 
 impl Layer {
     /// A layer under the children of `hwnd`, `size` screen pixels large. It
-    /// shows nothing until `show`.
-    pub fn new(device: &ID3D11Device, hwnd: HWND, size: (u32, u32)) -> Result<Layer> {
+    /// shows nothing until `show`. `middle`: Windows may show the middle.
+    pub fn new(device: &ID3D11Device, hwnd: HWND, size: (u32, u32), middle: bool) -> Result<Layer> {
         // SAFETY: plain creation calls; everything is written to locals.
         unsafe {
             let context = device.GetImmediateContext()?;
@@ -499,7 +499,7 @@ impl Layer {
                 ..Default::default()
             };
             let swap = factory.CreateSwapChainForComposition(device, &about, None)?;
-            let tree = Tree::new(&dxgi, hwnd, &swap, BLUR * size.0 as f32 / WINDOW_WIDTH)?;
+            let tree = Tree::new(&dxgi, hwnd, &swap, middle.then_some(BLUR * size.0 as f32 / WINDOW_WIDTH))?;
 
             let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
             let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;

@@ -15,6 +15,7 @@
 //! `VERSION` (odd while the page writes), u32 `MOVING` (1 while something in
 //! the page moves), then the numbers of `Scene` as f32.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Mutex;
@@ -101,6 +102,50 @@ fn saves_battery() -> bool {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: fills the struct it is given.
     unsafe { GetSystemPowerStatus(&mut status) }.is_ok() && status.SystemStatusFlag == 1
+}
+
+/// Whether glass_layer.rs may use what dwmapi.dll has but doesn't promise.
+/// Should an update of Windows change it, using it could end Flick where no
+/// error can be caught. So a file says "trying" from before it is first used
+/// on a version of the dll until it has worked for a while, then "fine". Found
+/// still "trying", Flick ended there: that version is left alone.
+struct Trial {
+    path: PathBuf,
+    dll: String,
+    allowed: bool,
+    proven: bool,
+}
+
+/// How long it has to work.
+const TRIAL: Duration = Duration::from_secs(3);
+
+impl Trial {
+    fn begin(path: PathBuf, dll: String) -> Trial {
+        let said = std::fs::read_to_string(&path).unwrap_or_default();
+        let proven = said == format!("fine {dll}");
+        let trial = Trial { allowed: said != format!("trying {dll}"), path, dll, proven };
+        // Not without a note of it.
+        let noted = trial.proven || !trial.allowed || trial.note("trying").is_ok();
+        Trial { allowed: trial.allowed && noted, ..trial }
+    }
+
+    fn worked(&mut self) {
+        if self.allowed && !self.proven {
+            self.proven = self.note("fine").is_ok();
+        }
+    }
+
+    fn note(&self, word: &str) -> std::io::Result<()> {
+        crate::config_edit::write_atomic(&self.path, &format!("{word} {}", self.dll))
+    }
+}
+
+/// Tells one version of dwmapi.dll from another: its size and when it was made.
+fn dwmapi() -> Option<String> {
+    let dll = std::path::Path::new(&std::env::var_os("SystemRoot")?).join(r"System32\dwmapi.dll");
+    let about = std::fs::metadata(dll).ok()?;
+    let made = about.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(format!("{}-{}", about.len(), made.as_secs()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -362,15 +407,21 @@ mod session {
         if !current(id) {
             return Ok(End::Stopped);
         }
+        let path = crate::config::config_path().with_file_name("glass-middle.txt");
+        let mut trial = dwmapi().map(|dll| Trial::begin(path, dll));
+        let allowed = trial.as_ref().is_some_and(|t| t.allowed);
         let on = device.as_raw() as isize;
         if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height)) {
             // The window has room for one layer: the old one goes first.
             *kept = None;
-            *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height))?));
+            *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height), allowed)?));
         }
         let layer = &mut kept.as_mut().ok_or_else(failed)?.1;
         open.session.StartCapture()?;
-        let end = follow(app, id, events, &open.pool, layer, &shared, (hwnd, monitor, area, size), started);
+        let end = follow(app, id, events, &open.pool, layer, &shared, &mut trial, (hwnd, monitor, area, size), started);
+        if let Some(trial) = &mut trial {
+            trial.worked();
+        }
         // Off the window, so that the next show does not begin with this picture.
         let _ = layer.show(false);
         end
@@ -380,7 +431,7 @@ mod session {
     #[allow(clippy::too_many_arguments)]
     fn follow(
         app: &AppHandle, id: u64, events: &mpsc::Receiver<Event>, pool: &Direct3D11CaptureFramePool, layer: &mut Layer,
-        shared: &Shared, (hwnd, monitor, area, size): (HWND, HMONITOR, RECT, windows::Graphics::SizeInt32), started: Instant,
+        shared: &Shared, trial: &mut Option<Trial>, (hwnd, monitor, area, size): (HWND, HMONITOR, RECT, windows::Graphics::SizeInt32), started: Instant,
     ) -> windows::core::Result<End> {
         let failed = || windows::core::Error::from(E_FAIL);
         let (mut have, mut shown, mut drawn) = (false, false, Scene::default());
@@ -448,6 +499,11 @@ mod session {
                         crate::timing::mark("live.first", started.elapsed().as_micros() as u64);
                         let _ = app.emit_to(crate::window::LABEL, "bar:layer", ());
                     }
+                }
+            }
+            if shown && started.elapsed() > TRIAL {
+                if let Some(trial) = trial {
+                    trial.worked();
                 }
             }
             if ink_due && told_at.elapsed() >= INK_POLL {
@@ -586,6 +642,23 @@ mod tests {
         assert_eq!(piece_on(monitor, r(-2000, -10, -1320, 450)), piece((0, 0), (80, 10), (600, 450)));
         assert_eq!(piece_on(monitor, r(0, 200, 680, 660)), None, "on the other one");
         assert_eq!(piece_on(monitor, r(-5, 5, -5, 5)), None);
+    }
+
+    #[test]
+    fn what_ended_flick_is_not_tried_again_until_windows_changes() {
+        let dir = std::env::temp_dir().join(format!("flick-trial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let begin = |dll: &str| Trial::begin(dir.join("t.txt"), dll.into());
+        let mut first = begin("1");
+        assert!(first.allowed && !first.proven);
+        assert!(!begin("1").allowed, "ended before it was fine");
+        assert!(begin("2").allowed, "another Windows");
+        first.worked();
+        let again = begin("1");
+        assert!(again.allowed && again.proven);
+        assert!(!Trial::begin(dir.join("no such folder").join("t.txt"), "1".into()).allowed, "can't be noted");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(dwmapi().is_some());
     }
 
     #[test]
