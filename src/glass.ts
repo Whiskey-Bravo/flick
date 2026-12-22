@@ -120,3 +120,14 @@ export const SATURATION = 1.1;
 export function inkIsDark(mean: number): boolean {
   return mean > 150;
 }
+
+// The same while the picture is live: it has to become clearly light or dark
+// before the ink changes, so that a video does not make the text flicker.
+export function inkStaysDark(mean: number, dark: boolean): boolean {
+  return dark ? mean > 130 : mean > 170;
+}
+
+// The memory the back end shares with the page (live.rs): four numbers (the
+// frame in it, its brightness, the last frame taken over, one spare), then
+// the pixels.
+export const LIVE = { header: 16, seq: 0, brightness: 1, seen: 2 };

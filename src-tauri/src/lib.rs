@@ -1,6 +1,7 @@
 mod after_hide;
 mod answers;
 mod backdrop;
+mod live;
 mod bookmarks;
 mod clipboard;
 mod env_refresh;

@@ -3,7 +3,7 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DARK, DEFAULT_APPEARANCE, GLASS_DARK_INK, applyAppearance, layoutHeight, menuViewHeight, svgDataUrl, themedSvg, type Appearance } from "./appearance";
-import { bmpPixels, boxWithin, inkIsDark, type Box } from "./glass";
+import { bmpPixels, boxWithin, inkIsDark, inkStaysDark, LIVE, type Box } from "./glass";
 import { GlassPane } from "./glassPane";
 import { HIGHLIGHT, LIST, pressed, settled, stepSpring, stretch, type Spring } from "./spring";
 import { builtinName, fallbackName, forgetFailedIcons, pickIconSrc, serverUrl } from "./icons";
@@ -228,6 +228,8 @@ function themeGlass() {
     pane = new GlassPane(() => {
       glassDrawn = "";
       followGlass();
+      // A live frame that came while there was nothing to draw it with.
+      takeFrame();
     });
     glassLayers[0].append(pane.canvas, plainPicture);
   }
@@ -952,7 +954,56 @@ invoke<Appearance>("appearance").then(themed, () => {});
 // before each show and says so here; the glass pane draws it. It is let go
 // when the bar hides.
 let backdropId = 0;
+// The live picture (live.rs), which takes over from the still one: memory
+// shared with the back end, and whether a frame of it has been drawn.
+type Live = { memory: ArrayBuffer; head: Uint32Array; width: number; height: number; drawn: boolean };
+type SharedBufferEvent = { getBuffer: () => ArrayBuffer; additionalData?: { glass?: { width: number; height: number } } };
+type WebView = { addEventListener: (type: "sharedbufferreceived", listener: (e: SharedBufferEvent) => void) => void; releaseBuffer: (b: ArrayBuffer) => void };
+const webview = (window as unknown as { chrome?: { webview?: WebView } }).chrome?.webview;
+let live: Live | null = null;
+let inkChanged = 0;
+const setInk = (dark: boolean) => {
+  if (dark === darkInk) return;
+  darkInk = dark;
+  inkChanged = performance.now();
+  paint();
+};
+// Lets the shared memory go. The pane must not hold on to a frame in it.
+const endLive = () => {
+  if (!live) return;
+  if (live.drawn) pane?.show(null);
+  webview?.releaseBuffer(live.memory);
+  live = null;
+};
+const takeFrame = () => {
+  if (!live || !pane?.works || !glassOn()) return;
+  const seq = live.head[LIVE.seq];
+  if (seq === live.head[LIVE.seen]) return;
+  const { memory, width, height } = live;
+  const bytes = new Uint8Array(memory, LIVE.header, width * height * 4);
+  const brightness = live.head[LIVE.brightness];
+  pane.show({ width, height, bytes, format: "bgra", bottomFirst: false });
+  if (!live.drawn) {
+    live.drawn = true;
+    glassDrawn = "";
+    followGlass();
+  }
+  // The back end may write the next one.
+  live.head[LIVE.seen] = seq;
+  if (performance.now() - inkChanged > 500) setInk(inkStaysDark(brightness, darkInk));
+};
+webview?.addEventListener("sharedbufferreceived", (e) => {
+  const glass = e.additionalData?.glass;
+  if (!glass) return;
+  endLive();
+  const memory = e.getBuffer();
+  live = { memory, head: new Uint32Array(memory, 0, LIVE.header / 4), ...glass, drawn: false };
+  // The first frame may be in it already.
+  takeFrame();
+});
+listen("bar:frame", takeFrame).catch(listenFailed);
 const setBackdrop = async (id: number) => {
+  endLive();
   backdropId = id;
   const url = `http://flick-backdrop.localhost/${id}`;
   const plain = id > 0 && !pane?.works;
@@ -962,8 +1013,8 @@ const setBackdrop = async (id: number) => {
     return;
   }
   const file = await fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null);
-  // Hidden or shown again meanwhile: that picture is no longer the one.
-  if (backdropId !== id) return;
+  // Hidden or shown again meanwhile, or live already: that picture is no longer the one.
+  if (backdropId !== id || live?.drawn) return;
   const picture = file && bmpPixels(file);
   pane.show(picture ? { ...picture, format: "bgr", bottomFirst: true } : null);
   glassDrawn = "";
@@ -971,11 +1022,7 @@ const setBackdrop = async (id: number) => {
 };
 listen<{ id: number; brightness: number }>("bar:backdrop", (e) => {
   setBackdrop(e.payload.id);
-  const dark = e.payload.id > 0 && inkIsDark(e.payload.brightness);
-  if (dark !== darkInk) {
-    darkInk = dark;
-    paint();
-  }
+  setInk(e.payload.id > 0 && inkIsDark(e.payload.brightness));
 }).catch(listenFailed);
 listen("bar:hidden", () => setBackdrop(0)).catch(listenFailed);
 

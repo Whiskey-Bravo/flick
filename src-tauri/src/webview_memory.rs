@@ -184,23 +184,31 @@ fn mark_name(level: Level) -> &'static str {
 }
 
 /// `ICoreWebView2_19` of the controller's WebView, or `None` when the runtime
-/// is too old for it. The `windows-core` that `webview2-com` is built on is
-/// not the one this crate uses and is not re-exported, so its `cast` is out of
-/// reach: this is the same `QueryInterface` call, made by hand.
+/// is too old for it.
 ///
 /// # Safety
 /// Main thread, with a live controller.
 unsafe fn memory_interface(
     webview: &tauri::webview::PlatformWebview,
 ) -> Option<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19> {
-    use std::ffi::c_void;
-    use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_19;
-    // IID of ICoreWebView2_19.
-    let iid = windows::core::GUID::from_u128(0x6921f954_79b0_437f_a997_c85811897c68);
     let core = webview.controller().CoreWebView2().ok()?;
+    interface(&core, 0x6921f954_79b0_437f_a997_c85811897c68)
+}
+
+/// Another interface (`T`, whose id is `iid`) of a WebView2 object, or `None`
+/// when the runtime is too old for it. The `windows-core` that `webview2-com`
+/// is built on is not the one this crate uses and is not re-exported, so its
+/// `cast` is out of reach: this is the same `QueryInterface` call, made by hand.
+///
+/// # Safety
+/// The object's own thread; `object` and `T` are COM interfaces, and `iid` is `T`'s.
+pub(crate) unsafe fn interface<O, T>(object: &O, iid: u128) -> Option<T> {
+    use std::ffi::c_void;
+    const { assert!(std::mem::size_of::<O>() == std::mem::size_of::<*mut c_void>() && std::mem::size_of::<T>() == std::mem::size_of::<*mut c_void>()) };
+    let iid = windows::core::GUID::from_u128(iid);
     // A COM interface is a pointer to a pointer to its vtable, which starts
     // with IUnknown's QueryInterface, AddRef, Release.
-    let raw: *mut c_void = std::mem::transmute_copy(&core);
+    let raw: *mut c_void = std::mem::transmute_copy(object);
     if raw.is_null() {
         return None;
     }
@@ -212,7 +220,7 @@ unsafe fn memory_interface(
         return None;
     }
     // The call added a reference; the wrapper's drop releases it.
-    Some(std::mem::transmute::<*mut c_void, ICoreWebView2_19>(found))
+    Some(std::mem::transmute_copy::<*mut c_void, T>(&found))
 }
 
 #[cfg(test)]

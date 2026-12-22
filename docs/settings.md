@@ -27,10 +27,11 @@ Settings has an Appearance tab for how the bar looks and moves. The same choices
 
 **Your own colours.** Pick Custom and set eight colours with the colour pickers: background, selected row, border, text, muted text, accent, error and warning. "Start from" copies a built-in theme to begin with. Settings warns when text would be hard to read. In the config: `theme = "custom"` and `custom_theme = { background = "#101418", text = "#e8eef4", accent = "#4fd1c5" }`; a colour you leave out is taken from Dark.
 
-**Glass.** The bar looks like a pane of glass: what is behind it shows through, softened, and bends at the rim. To do that, Flick takes a picture of the screen area behind the bar each time the bar opens.
+**Glass.** The bar looks like a pane of glass: what is behind it shows through, softened, and bends at the rim. To do that, Flick takes a picture of the screen area behind the bar when the bar opens, and keeps it live while the bar is open.
 
-- Only that rectangle is read. The picture is kept in memory while the bar is open and dropped when it closes; it is never saved or sent anywhere. Other themes take no picture.
-- The picture is still: a video playing behind the bar is frozen inside the pane until you close the bar.
+- Only that rectangle is used. The picture is kept in memory while the bar is open and dropped when it closes; it is never saved or sent anywhere. Other themes take no picture.
+- A video playing behind the bar keeps playing inside the pane. This needs a recent Windows 11 that can leave the bar itself out of the picture. On an older one, and while battery saver is on, the picture stays as it was when the bar opened.
+- With Windows' Transparency effects off the bar uses the dark look instead.
 - The text is dark over a light background and white over a dark one.
 - The Settings window uses the Dark colours under Glass.
 

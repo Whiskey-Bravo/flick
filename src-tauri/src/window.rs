@@ -297,6 +297,9 @@ fn show_as(app: &AppHandle, shown: Shown, mut steps: crate::timing::Steps) {
     crate::webview_memory::shown(app);
     steps.step("webview_normal");
     reveal_window(&w, &mut steps);
+    if hidden {
+        start_live(app);
+    }
     let _ = match shown {
         Shown::Fresh => app.emit_to(LABEL, "bar:shown", ()),
         Shown::Armed(item) => app.emit_to(LABEL, "bar:armed", item),
@@ -324,13 +327,17 @@ pub fn reveal(app: &AppHandle) {
     set_weather_hidden(app, false);
     if let Some(w) = bar(app) {
         // Hiding let go of the picture behind the glass.
-        if !w.is_visible().unwrap_or(false) {
+        let hidden = !w.is_visible().unwrap_or(false);
+        if hidden {
             take_backdrop(app, &w);
         }
         // The bar comes back without `show_as`: the memory tracker must still
         // learn that it is visible (and put the WebView back to normal).
         crate::webview_memory::shown(app);
         reveal_window(&w, &mut crate::timing::Steps::off());
+        if hidden {
+            start_live(app);
+        }
     }
 }
 
@@ -407,6 +414,7 @@ const GLASS_BAR_HEIGHT: f64 = 460.0;
 /// recorded, so the next call (the next reload) does it.
 pub fn set_glass(app: &AppHandle, on: bool) {
     if !on {
+        crate::live::stop();
         crate::backdrop::clear();
     }
     if bar(app).is_none() {
@@ -596,6 +604,13 @@ fn take_backdrop(app: &AppHandle, w: &WebviewWindow) {
     let _ = app.emit_to(LABEL, "bar:backdrop", taken.unwrap_or_default());
 }
 
+/// Glass only, once the bar is on screen: its picture goes live.
+fn start_live(app: &AppHandle) {
+    if GLASS.load(Ordering::SeqCst) {
+        crate::live::start(app);
+    }
+}
+
 /// Tells the weather store whether the bar is hidden (memory only).
 fn set_weather_hidden(app: &AppHandle, hidden: bool) {
     if let Some(state) = app.try_state::<crate::AppState>() {
@@ -604,6 +619,7 @@ fn set_weather_hidden(app: &AppHandle, hidden: bool) {
 }
 
 pub fn hide(app: &AppHandle) {
+    crate::live::stop();
     // A weather city still waiting for the typing pause is forgotten, so a
     // hidden bar never sends a request.
     set_weather_hidden(app, true);

@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, held, inkIsDark, lensFit, lensShift, refraction } from "./glass";
+import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, held, inkIsDark, inkStaysDark, lensFit, lensShift, refraction } from "./glass";
 
 describe("glass", () => {
   const box = { x: 0, y: 0, w: 656, h: 430 };
@@ -90,6 +90,13 @@ describe("glass", () => {
     for (const ink of [false, true]) {
       for (let y = 0.02; y <= 1; y += 0.02) expect(held(y, ink)).toBeGreaterThan(held(y - 0.02, ink));
     }
+  });
+
+  it("keeps the ink of a live picture until it is clearly light or dark", () => {
+    expect([inkStaysDark(160, false), inkStaysDark(171, false)]).toEqual([false, true]);
+    expect([inkStaysDark(140, true), inkStaysDark(130, true)]).toEqual([true, false]);
+    // Whatever the still picture chose is kept by the same picture live.
+    for (const mean of [150, 151]) expect(inkStaysDark(mean, inkIsDark(mean))).toBe(inkIsDark(mean));
   });
 
   it("writes in dark ink only on a light picture", () => {

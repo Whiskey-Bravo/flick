@@ -3,6 +3,9 @@
 //! panel (blurred a little, bent at the edges), which is what makes the panel
 //! look like glass.
 //!
+//! It is a still one; where Windows allows it, live.rs keeps it up to date
+//! while the bar is open.
+//!
 //! The picture is only ever the bar window's own rectangle, lives in memory
 //! while the bar is open, and is dropped when the bar hides. It is never
 //! written to disk or sent anywhere. Nothing is captured under other themes.
@@ -53,7 +56,7 @@ pub fn take(x: i32, y: i32, width: u32, height: u32) -> Option<Taken> {
 
 /// The average brightness of BGRA pixels, 0 to 255, from every 16th pixel
 /// (plenty for "light or dark", and quick). Empty input counts as black.
-fn mean_brightness(pixels: &[u8]) -> u8 {
+pub(crate) fn mean_brightness(pixels: &[u8]) -> u8 {
     let (mut sum, mut count) = (0u64, 0u64);
     for px in pixels.chunks_exact(4).step_by(16) {
         // Rec. 601 luma, in thousandths.

@@ -1063,6 +1063,7 @@ dependencies = [
  "toml_edit 0.25.19+spec-1.1.0",
  "webview2-com",
  "windows 0.61.3",
+ "windows-collections 0.2.0",
  "zip",
 ]
 
