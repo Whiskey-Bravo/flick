@@ -137,6 +137,9 @@ export function Appearance({ state }: { state: SettingsState }) {
           ))}
         </div>
         {theme === "glass" && <p class="hint">Glass shows what is behind the bar. This window stays dark.</p>}
+        {theme === "glass" && !state.glass_live && (
+          <p class="error">Transparency effects are off in Windows, so the bar uses the dark look.</p>
+        )}
         {theme === "acrylic" && (
           <p class="hint">
             Acrylic shows a live blur of what is behind the bar. It needs Windows 11 22H2 or later and Transparency effects on. This window stays dark.

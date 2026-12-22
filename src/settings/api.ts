@@ -87,6 +87,7 @@ export type SettingsState = {
   themes: ThemeInfo[];
   /** Whether Windows can show the Acrylic theme's live blur right now. */
   acrylic_live: boolean;
+  glass_live: boolean;
   /** The languages `tr` knows, as [code, name]. */
   languages: [string, string][];
 };

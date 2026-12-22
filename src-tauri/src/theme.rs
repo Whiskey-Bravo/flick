@@ -87,7 +87,7 @@ pub struct Appearance {
     /// The bar is see-through glass; `colors` then tint it.
     pub glass: bool,
     /// The bar shows Windows' live blur of what is behind it; `colors` tint
-    /// it. Off when Windows cannot show it (see [`with_acrylic`]).
+    /// it. Off when Windows cannot show it (see [`with_effects`]).
     pub acrylic: bool,
     /// One of [`ANIMATIONS`].
     pub animations: String,
@@ -215,14 +215,14 @@ pub fn resolve(theme: &str, custom: &CustomTheme, animations: &str) -> Appearanc
     }
 }
 
-/// Acrylic where Windows cannot show the live blur (`live` false: an older
-/// Windows, or Transparency effects off) becomes the dark look, so its text
-/// stays readable; the theme's name stays, so Settings still shows it chosen.
-pub fn with_acrylic(a: Appearance, live: bool) -> Appearance {
-    if !a.acrylic || live {
+/// Acrylic and Glass where they are not to be shown (`live` false, see
+/// `window::see_through`) become the dark look, so their text stays readable;
+/// the theme's name stays, so Settings still shows it chosen.
+pub fn with_effects(a: Appearance, live: bool) -> Appearance {
+    if !(a.acrylic || a.glass) || live {
         return a;
     }
-    Appearance { colors: builtin("dark").expect("dark is built in"), acrylic: false, ..a }
+    Appearance { colors: builtin("dark").expect("dark is built in"), acrylic: false, glass: false, ..a }
 }
 
 /// The channels of a `#rrggbb` colour, 0 to 255.
@@ -294,16 +294,16 @@ mod tests {
     }
 
     #[test]
-    fn acrylic_falls_back_to_dark_where_windows_cannot_show_it() {
-        let a = resolve("acrylic", &CustomTheme::default(), "high");
-        let off = with_acrylic(a.clone(), false);
-        assert_eq!((off.theme.as_str(), off.acrylic, off.animations.as_str()), ("acrylic", false, "high"));
-        assert_eq!(off.colors, builtin("dark").unwrap());
-        assert_eq!(with_acrylic(a.clone(), true), a);
-        for other in ["glass", "dark"] {
-            let o = resolve(other, &CustomTheme::default(), "");
-            assert_eq!(with_acrylic(o.clone(), false), o);
+    fn see_through_themes_fall_back_to_dark_without_transparency() {
+        for name in ["acrylic", "glass"] {
+            let a = resolve(name, &CustomTheme::default(), "high");
+            let off = with_effects(a.clone(), false);
+            assert_eq!((off.theme.as_str(), off.acrylic, off.glass, off.animations.as_str()), (name, false, false, "high"));
+            assert_eq!(off.colors, builtin("dark").unwrap());
+            assert_eq!(with_effects(a.clone(), true), a);
         }
+        let dark = resolve("dark", &CustomTheme::default(), "");
+        assert_eq!(with_effects(dark.clone(), false), dark);
     }
 
     #[test]

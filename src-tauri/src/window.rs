@@ -282,8 +282,8 @@ fn show_as(app: &AppHandle, shown: Shown, mut steps: crate::timing::Steps) {
     // After the move and before the bar is on screen: Glass shows what is
     // behind it. An already open bar keeps the picture it has.
     if hidden {
+        refresh_effects(app);
         take_backdrop(app, &w);
-        refresh_acrylic(app);
         // Acrylic: the window kept the last list's height. Shrunk before it is
         // on screen, so no tall blur shows below the fresh bar; the page tells
         // the panel's height right after and the window grows to it.
@@ -472,26 +472,23 @@ pub fn set_acrylic(app: &AppHandle, on: bool) {
     }
 }
 
-/// Whether the Acrylic theme's live blur must be switched because Windows'
-/// Transparency setting changed since it was last applied (`on`).
-fn acrylic_changed(theme: &str, live: bool, on: bool) -> bool {
-    theme == "acrylic" && live != on
-}
-
-/// Before a show under the Acrylic theme: picks up a Transparency effects
+/// Before a show under a see-through theme: picks up a Transparency effects
 /// setting changed while Flick ran, so the bar never shows white text on the
 /// solid colour Windows puts in place of the blur. Other themes read nothing.
-fn refresh_acrylic(app: &AppHandle) {
+fn refresh_effects(app: &AppHandle) {
     let Some(state) = app.try_state::<crate::AppState>() else { return };
     let look = state.mirror.appearance();
-    if look.theme != "acrylic" {
+    let on = match look.theme.as_str() {
+        "acrylic" => ACRYLIC.load(Ordering::SeqCst),
+        "glass" => GLASS.load(Ordering::SeqCst),
+        _ => return,
+    };
+    let live = see_through(&look.theme);
+    if live == on {
         return;
     }
-    let live = acrylic_live();
-    if !acrylic_changed(&look.theme, live, ACRYLIC.load(Ordering::SeqCst)) {
-        return;
-    }
-    let look = crate::theme::with_acrylic(look, live);
+    let look = crate::theme::with_effects(look, live);
+    set_glass(app, look.glass);
     set_acrylic(app, look.acrylic);
     let _ = app.emit("appearance:changed", look);
 }
@@ -522,6 +519,22 @@ pub fn apply_bar_shape(app: &AppHandle, panel_height: f64) {
 /// registry each time (cheap; the setting can change while Flick runs).
 pub fn acrylic_live() -> bool {
     acrylic_possible(registry::build(), registry::transparency())
+}
+
+/// Whether Glass is to be shown: not with Transparency effects off, which
+/// asks every program for solid surfaces.
+pub fn glass_live() -> bool {
+    registry::transparency() != Some(0)
+}
+
+/// Whether the see-through look of `theme` is to be shown now; true for the
+/// themes that have none.
+pub fn see_through(theme: &str) -> bool {
+    match theme {
+        "acrylic" => acrylic_live(),
+        "glass" => glass_live(),
+        _ => true,
+    }
 }
 
 /// The rule behind [`acrylic_live`]: an unknown build counts as too old, an
@@ -776,12 +789,8 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_transparency_setting_is_picked_up_at_the_next_show() {
-        assert!(acrylic_changed("acrylic", false, true), "Transparency effects turned off");
-        assert!(acrylic_changed("acrylic", true, false), "turned back on");
-        assert!(!acrylic_changed("acrylic", true, true));
-        assert!(!acrylic_changed("glass", false, false));
-        assert!(!acrylic_changed("dark", false, false));
+    fn solid_themes_never_ask_windows_about_transparency() {
+        assert!(see_through("dark") && see_through("custom"));
     }
 
     #[test]
