@@ -8,6 +8,7 @@
 //! Windows' own backdrop, which is never late, with the shader's tint and the
 //! selected row's light laid over it.
 
+use std::cell::Cell;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -96,6 +97,7 @@ struct Tree {
     root: ContainerVisual,
     backdrop: SpriteVisual,
     shape: CompositionRoundedRectangleGeometry,
+    nudged: Cell<bool>,
 }
 
 impl Tree {
@@ -147,11 +149,15 @@ impl Tree {
         root.Children()?.InsertAtBottom(&backdrop)?;
         root.Children()?.InsertAtTop(&glass)?;
         target.SetRoot(&root)?;
-        Ok(Tree { app: app.clone(), target, root, backdrop, shape })
+        Ok(Tree { app: app.clone(), target, root, backdrop, shape, nudged: Cell::new(false) })
     }
 
     /// Fits the backdrop under the panel; a pixel inside it, so that only the
     /// shader's smooth edge is seen.
+    ///
+    /// Called whenever what is behind has changed. Windows can keep showing
+    /// the backdrop from before the last change until the visual itself
+    /// changes, so each call changes it by a hair.
     fn place(&self, scene: &Scene) -> Result<()> {
         let [left, top, scale, opacity] = scene.place;
         let to_px = scene.ratio;
@@ -162,7 +168,8 @@ impl Tree {
         let corner = (scene.panel[2] * scale * to_px - 1.0).max(0.0);
         self.backdrop.SetOffset(Vector3 { X: left * to_px + 1.0, Y: top * to_px + 1.0, Z: 0.0 })?;
         self.backdrop.SetSize(size)?;
-        self.backdrop.SetOpacity(opacity)?;
+        self.nudged.set(!self.nudged.get());
+        self.backdrop.SetOpacity(if self.nudged.get() { opacity * 0.996 } else { opacity })?;
         self.shape.SetSize(size)?;
         self.shape.SetCornerRadius(Vector2 { X: corner, Y: corner })
     }
