@@ -9,6 +9,9 @@
 //! late, with the shader's tint and the selected row's light laid over it.
 //! Where Windows can't do that, the captured picture fills the middle too.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use windows::core::{s, w, IUnknown, Interface, Result, BOOL, HRESULT, PCSTR};
 use windows::Win32::Foundation::{FALSE, HMODULE, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
@@ -88,6 +91,8 @@ pub struct Layer {
     counted: ID3D11Query,
     swap: IDXGISwapChain1,
     tree: Tree,
+    /// Windows showed the middle once and then failed to.
+    pub lost_middle: bool,
 }
 
 /// What Windows shows under the page: what is behind the bar, where it can
@@ -127,6 +132,10 @@ impl Tree {
 /// promise: each function is found by its number and may be missing, and any
 /// failure means doing without it.
 struct Behind {
+    /// While the bar is open. First, so that it ends before what it uses goes.
+    watch: Option<Watch>,
+    /// Where the bar was when last told.
+    bar: RECT,
     hwnd: HWND,
     /// Cuts the panel's shape out of the blurred picture.
     shape: IDCompositionVisual3,
@@ -196,12 +205,13 @@ impl Behind {
             let shape: IDCompositionVisual3 = device.CreateVisual()?.cast()?;
             shape.SetClip(&clip)?;
             shape.AddVisual(&picture, false, None)?;
-            Ok(Behind { hwnd, shape, clip, curve, dark_ink: Default::default(), shell, desktop, windows, update })
+            Ok(Behind { watch: None, bar: RECT::default(), hwnd, shape, clip, curve, dark_ink: Default::default(), shell, desktop, windows, update })
         }
     }
 
-    /// Shows what is behind `bar` (screen px), with the windows there are now.
-    fn look(&self, bar: RECT) -> Result<()> {
+    /// Shows what is behind `bar` (screen px) and keeps it so. `wake` is called
+    /// when that fails later on.
+    fn look(&mut self, device: &IDCompositionDesktopDevice, bar: RECT, wake: impl Fn() + Send + 'static) -> Result<()> {
         let size = SIZE { cx: bar.right - bar.left, cy: bar.bottom - bar.top };
         // SAFETY: live numbers and structs that outlive the calls.
         unsafe {
@@ -214,8 +224,16 @@ impl Behind {
                 bottom: bar.bottom - shell.top,
             };
             DwmUpdateThumbnailProperties(self.desktop.0, &desktop_at(on_shell, size))?;
-            (self.update)(self.windows.0, std::ptr::null(), 0, &self.hwnd, 1, &bar, &size, 1).ok()
+            // The bar's own move wakes the watch too: two requests at once would flicker.
+            if self.watch.is_none() {
+                let look = Look { hwnd: self.hwnd, windows: self.windows.0, update: self.update, device: device.clone() };
+                look.again(&left_out(self.hwnd))?;
+                self.watch = Some(Watch::start(look, wake)?);
+            }
+            device.Commit()?;
         }
+        self.bar = bar;
+        Ok(())
     }
 
     /// Fits the picture under the panel; a pixel inside it, so that only the
@@ -264,27 +282,52 @@ struct Look {
 unsafe impl Send for Look {}
 
 impl Look {
-    fn again(&self) -> Result<()> {
+    fn again(&self, left_out: &[HWND]) -> Result<()> {
         // SAFETY: structs that outlive the call; a number that was let go is an error.
         unsafe {
             let mut bar = RECT::default();
             GetWindowRect(self.hwnd, &mut bar)?;
             let size = SIZE { cx: bar.right - bar.left, cy: bar.bottom - bar.top };
-            (self.update)(self.windows, std::ptr::null(), 0, &self.hwnd, 1, &bar, &size, 1).ok()?;
+            (self.update)(self.windows, std::ptr::null(), 0, left_out.as_ptr(), left_out.len() as u32, &bar, &size, 1).ok()?;
             self.device.Commit()
         }
     }
 }
 
+/// The bar, and the windows that ask to be in no screenshot: they are not in
+/// the captured rim either, and the glass must not carry them into one.
+fn left_out(bar: HWND) -> Vec<HWND> {
+    unsafe extern "system" fn each(hwnd: HWND, list: LPARAM) -> BOOL {
+        // SAFETY: the list below, for as long as the enumeration runs.
+        let list = unsafe { &mut *(list.0 as *mut Vec<HWND>) };
+        let mut asks = 0;
+        // SAFETY: a window that is gone is an error.
+        if unsafe { IsWindowVisible(hwnd).as_bool() && GetWindowDisplayAffinity(hwnd, &mut asks).is_ok() } && asks != WDA_NONE.0 {
+            list.push(hwnd);
+        }
+        TRUE
+    }
+    let mut list = vec![bar];
+    // SAFETY: `each` gets the list it expects, and only during the call.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut list as *mut Vec<HWND> as isize)) };
+    list
+}
+
+/// How long the list above is good for while windows only move.
+const LIST_KEEPS: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Looks again the moment a window moves, opens, closes or comes to the front,
 /// on a thread of its own, until dropped.
-pub struct Watch {
+struct Watch {
+    failed: Arc<AtomicBool>,
     thread: u32,
     running: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Watch {
-    fn start(look: Look) -> Option<Watch> {
+    fn start(look: Look, wake: impl Fn() + Send + 'static) -> Result<Watch> {
+        let failed = Arc::new(AtomicBool::new(false));
+        let says = failed.clone();
         let (tell, answer) = std::sync::mpsc::channel();
         let running = std::thread::Builder::new()
             .name("flick-glass-watch".into())
@@ -301,6 +344,8 @@ impl Watch {
                         hook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE),
                         hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
                     ];
+                    let mut list = left_out(look.hwnd);
+                    let mut listed = std::time::Instant::now();
                     'watching: loop {
                         MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
                         // Windows calls `window_event` from in here, once for each event waiting.
@@ -309,8 +354,16 @@ impl Watch {
                                 break 'watching;
                             }
                         }
-                        if MOVED.take() {
-                            let _ = look.again();
+                        if let Some(only_moved) = SEEN.take() {
+                            if !only_moved || listed.elapsed() > LIST_KEEPS {
+                                list = left_out(look.hwnd);
+                                listed = std::time::Instant::now();
+                            }
+                            if look.again(&list).is_err() {
+                                says.store(true, Ordering::SeqCst);
+                                wake();
+                                break;
+                            }
                             // Asked twice for one picture, Windows now and
                             // then leaves the windows out of it.
                             let _ = DwmFlush();
@@ -321,8 +374,9 @@ impl Watch {
                     }
                 }
             })
-            .ok()?;
-        Some(Watch { thread: answer.recv().ok()?, running: Some(running) })
+            .map_err(|_| windows::core::Error::from(E_FAIL))?;
+        let thread = answer.recv().map_err(|_| windows::core::Error::from(E_FAIL))?;
+        Ok(Watch { failed, thread, running: Some(running) })
     }
 }
 
@@ -337,14 +391,15 @@ impl Drop for Watch {
 }
 
 thread_local! {
-    static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What came since the last look; true when windows only moved.
+    static SEEN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 unsafe extern "system" fn window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
     let inside = (EVENT_OBJECT_FOCUS..EVENT_OBJECT_LOCATIONCHANGE).contains(&event);
     // The cursor and everything inside windows moves too.
     if !inside && object == OBJID_WINDOW.0 && child == 0 && GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow() {
-        MOVED.set(true);
+        SEEN.set(Some(SEEN.get().unwrap_or(true) && event == EVENT_OBJECT_LOCATIONCHANGE));
     }
 }
 
@@ -522,9 +577,53 @@ impl Layer {
                 counted: made(counted)?,
                 swap,
                 tree,
+                lost_middle: false,
                 context,
             })
         }
+    }
+
+    /// The bar has hidden: lets go of everything seen of the screen, and
+    /// stops following it.
+    pub fn blank(&mut self) -> Result<()> {
+        if let Some(behind) = &mut self.tree.behind {
+            behind.watch = None;
+        }
+        self.show(false)?;
+        let black = [0.0; 4];
+        // SAFETY: plain calls on live objects.
+        unsafe {
+            let c = &self.context;
+            c.PSSetShaderResources(0, Some(&[None, None]));
+            for seen in self.pictures.iter().chain([&self.between, &self.soft, &self.sharp, &self.mean]) {
+                c.ClearRenderTargetView(&seen.target, &black);
+            }
+            c.CopyResource(&self.mean_out, &self.mean.texture);
+            // Both of the swap chain's pictures, one after the other.
+            for _ in 0..2 {
+                {
+                    let back: ID3D11Texture2D = self.swap.GetBuffer(0)?;
+                    let mut target = None;
+                    c.GetDevice()?.CreateRenderTargetView(&back, None, Some(&mut target))?;
+                    c.ClearRenderTargetView(&made(target)?, &black);
+                }
+                self.swap.Present(0, DXGI_PRESENT(0)).ok()?;
+            }
+            c.Flush();
+        }
+        Ok(())
+    }
+
+    /// An error once the graphics card was reset. Nothing else tells while
+    /// nothing is drawn.
+    pub fn alive(&self) -> Result<()> {
+        // SAFETY: plain calls on live objects.
+        unsafe { self.context.GetDevice()?.GetDeviceRemovedReason() }
+    }
+
+    /// Whether Windows shows the middle.
+    pub fn has_middle(&self) -> bool {
+        self.tree.behind.is_some()
     }
 
     /// Puts the layer on the window, once something is drawn, or takes it off.
@@ -540,23 +639,24 @@ impl Layer {
         }
     }
 
-    /// Tells Windows which part of the screen the bar covers. `watch` does the rest.
-    pub fn look_behind(&mut self, bar: RECT) {
-        if self.tree.behind.as_ref().is_some_and(|b| b.look(bar).is_err()) {
+    /// Tells Windows which part of the screen the bar covers, when that has
+    /// changed. True when Windows can't show the middle any more: it has to be
+    /// drawn. `wake` is called when that turns out while nobody asks.
+    pub fn look_behind(&mut self, bar: RECT, wake: impl Fn() + Send + 'static) -> bool {
+        let Some(behind) = &mut self.tree.behind else { return false };
+        let failed = behind.watch.as_ref().is_some_and(|w| w.failed.load(Ordering::SeqCst));
+        let started = behind.watch.is_some();
+        if failed || ((!started || behind.bar != bar) && behind.look(&self.tree.device, bar, wake).is_err()) {
             self.do_without();
+            return true;
         }
-    }
-
-    /// Keeps the windows in the middle where they are on the screen, until the
-    /// answer is dropped.
-    pub fn watch(&self) -> Option<Watch> {
-        let behind = self.tree.behind.as_ref()?;
-        Watch::start(Look { hwnd: behind.hwnd, windows: behind.windows.0, update: behind.update, device: self.tree.device.clone() })
+        false
     }
 
     /// Something Windows doesn't promise failed: the captured picture fills
     /// the middle from here on.
     fn do_without(&mut self) {
+        self.lost_middle = true;
         if let Some(behind) = self.tree.behind.take() {
             // SAFETY: a child of the root since `Tree::new`.
             let _ = unsafe { self.tree.root.RemoveVisual(&behind.shape) };

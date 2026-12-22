@@ -1,6 +1,6 @@
 //! Keeps the Glass theme's picture live while the bar is open: Windows
-//! captures the monitor with the bar itself left out, and the piece behind the
-//! bar goes to the bar page through memory the two share.
+//! captures the monitor with the bar itself left out, and glass_layer.rs draws
+//! the piece behind the bar in a layer under the page.
 //!
 //! The still picture of backdrop.rs comes first and stays wherever this can't
 //! run: Windows can't leave one window out of a capture, insists on its yellow
@@ -10,13 +10,13 @@
 //! Like the still picture, only the bar's own rectangle is copied out, only
 //! while the bar is open, and never to disk or anywhere else.
 //!
-//! glass_layer.rs draws the picture under the page. The page says where the
+//! The page says where the
 //! panel and the selected row are through a little memory the two share: u32
 //! `VERSION` (odd while the page writes), u32 `MOVING` (1 while something in
 //! the page moves), then the numbers of `Scene` as f32.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -51,10 +51,13 @@ enum Event {
 /// Counts starts and stops: a thread whose number is not current ends.
 static CURRENT: AtomicU64 = AtomicU64::new(0);
 static RUNNING: Mutex<Option<Sender<Event>>> = Mutex::new(None);
+/// Glass is off: nothing is kept for the next show.
+static FORGOTTEN: AtomicBool = AtomicBool::new(false);
 
 /// The bar is on screen under Glass: starts the live picture on its own thread.
 pub fn start(app: &AppHandle) {
     stop();
+    FORGOTTEN.store(false, Ordering::SeqCst);
     let id = CURRENT.load(Ordering::SeqCst);
     let (send, events) = mpsc::channel();
     *RUNNING.lock().unwrap_or_else(|e| e.into_inner()) = Some(send.clone());
@@ -89,8 +92,15 @@ pub fn glass_moves() {
 
 /// Glass is off: also lets go of what is kept between shows.
 pub fn forget() {
+    FORGOTTEN.store(true, Ordering::SeqCst);
     stop();
     session::forget();
+}
+
+/// Flick is quitting: that is not the end a `Trial` is about.
+pub fn quitting() {
+    stop();
+    Trial::settle();
 }
 
 fn current(id: u64) -> bool {
@@ -116,6 +126,9 @@ struct Trial {
     proven: bool,
 }
 
+/// The note of a trial that is still running.
+static TRYING: Mutex<Option<PathBuf>> = Mutex::new(None);
+
 /// How long it has to work.
 const TRIAL: Duration = Duration::from_secs(3);
 
@@ -126,12 +139,24 @@ impl Trial {
         let trial = Trial { allowed: said != format!("trying {dll}"), path, dll, proven };
         // Not without a note of it.
         let noted = trial.proven || !trial.allowed || trial.note("trying").is_ok();
-        Trial { allowed: trial.allowed && noted, ..trial }
+        if noted && !trial.proven && trial.allowed {
+            *TRYING.lock().unwrap_or_else(|e| e.into_inner()) = Some(trial.path.clone());
+        }
+        let allowed = trial.allowed && noted;
+        Trial { allowed, ..trial }
     }
 
     fn worked(&mut self) {
         if self.allowed && !self.proven {
+            TRYING.lock().unwrap_or_else(|e| e.into_inner()).take();
             self.proven = self.note("fine").is_ok();
+        }
+    }
+
+    /// Takes back a "trying" that ended without a crash: it says nothing.
+    fn settle() {
+        if let Some(path) = TRYING.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -306,6 +331,10 @@ mod session {
             // Perhaps the graphics card was reset: begin afresh next time.
             forget();
         }
+        // Switched off while this ran: `forget` could not have the layer then.
+        if FORGOTTEN.load(Ordering::SeqCst) {
+            forget();
+        }
         unsafe { RoUninitialize() };
         end
     }
@@ -408,37 +437,51 @@ mod session {
             return Ok(End::Stopped);
         }
         let path = crate::config::config_path().with_file_name("glass-middle.txt");
+        // However this ends, short of a crash.
+        struct Settle;
+        impl Drop for Settle {
+            fn drop(&mut self) {
+                Trial::settle();
+            }
+        }
+        let _settle = Settle;
         let mut trial = dwmapi().map(|dll| Trial::begin(path, dll));
         let allowed = trial.as_ref().is_some_and(|t| t.allowed);
         let on = device.as_raw() as isize;
-        if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height)) {
+        // Also anew when the shell or the window manager came back since.
+        if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height) && !(allowed && k.1.lost_middle)) {
             // The window has room for one layer: the old one goes first.
             *kept = None;
             *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height), allowed)?));
         }
         let layer = &mut kept.as_mut().ok_or_else(failed)?.1;
         open.session.StartCapture()?;
-        let end = follow(app, id, events, &open.pool, layer, &shared, &mut trial, (hwnd, monitor, area, size), started);
-        if let Some(trial) = &mut trial {
-            trial.worked();
+        let mut shown = false;
+        let end = follow(app, id, send, events, &open.pool, layer, &shared, &mut trial, &mut shown, (hwnd, monitor, area, size), started);
+        // Nothing seen is kept, and the next show does not begin with it.
+        let blank = layer.blank();
+        if shown {
+            if let Some(trial) = trial.as_mut().filter(|_| layer.has_middle()) {
+                trial.worked();
+            }
+            // Still under the lock, so that it can't come after the next one's `true`.
+            let _ = app.emit_to(crate::window::LABEL, "bar:layer", false);
         }
-        // Off the window, so that the next show does not begin with this picture.
-        let _ = layer.show(false);
+        if blank.is_err() {
+            *kept = None;
+        }
         end
     }
 
     /// Keeps the layer up to date until the bar hides.
     #[allow(clippy::too_many_arguments)]
     fn follow(
-        app: &AppHandle, id: u64, events: &mpsc::Receiver<Event>, pool: &Direct3D11CaptureFramePool, layer: &mut Layer,
-        shared: &Shared, trial: &mut Option<Trial>, (hwnd, monitor, area, size): (HWND, HMONITOR, RECT, windows::Graphics::SizeInt32), started: Instant,
+        app: &AppHandle, id: u64, send: &Sender<Event>, events: &mpsc::Receiver<Event>, pool: &Direct3D11CaptureFramePool, layer: &mut Layer,
+        shared: &Shared, trial: &mut Option<Trial>, shown: &mut bool, (hwnd, monitor, area, size): (HWND, HMONITOR, RECT, windows::Graphics::SizeInt32), started: Instant,
     ) -> windows::core::Result<End> {
         let failed = || windows::core::Error::from(E_FAIL);
-        let (mut have, mut shown, mut drawn) = (false, false, Scene::default());
+        let (mut have, mut drawn) = (false, Scene::default());
         let (mut told, mut told_at, mut ink_due) = (None, Instant::now(), false);
-        let mut looked = RECT::default();
-        // Started once the bar's place is known: two requests at once would flicker.
-        let mut watch = None;
         loop {
             let moving = have && shared.read(MOVING) == 1;
             let mut arrived = false;
@@ -449,7 +492,8 @@ mod session {
             } else {
                 match events.recv_timeout(if ink_due { INK_POLL } else { IDLE_POLL }) {
                     Ok(Event::Frame) => arrived = true,
-                    Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(Event::Wake) => {}
+                    Err(RecvTimeoutError::Timeout) => layer.alive()?,
                     Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Stopped),
                 }
             }
@@ -467,12 +511,9 @@ mod session {
             if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != layer.size || monitor_of(hwnd) != Some((monitor, area)) {
                 return Ok(End::Moved);
             }
-            if now != looked {
-                layer.look_behind(now);
-                looked = now;
-                watch = watch.or_else(|| layer.watch());
-            }
-            let mut changed = false;
+            let wake = send.clone();
+            let gave_up = layer.look_behind(now, move || drop(wake.send(Event::Wake)));
+            let mut changed = gave_up;
             if let Some((frame, piece)) = arrived.then(|| newest(pool)).flatten().zip(piece_on(area, now)) {
                 let content = frame.ContentSize()?;
                 if (content.Width, content.Height) != (size.Width, size.Height) {
@@ -483,7 +524,7 @@ mod session {
                 let cut = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
                 // SAFETY: a captured frame's surface is a texture.
                 let screen: ID3D11Texture2D = unsafe { frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()? };
-                changed = layer.take(&screen, &cut, piece.in_window, !have)?;
+                changed |= layer.take(&screen, &cut, piece.in_window, !have)?;
                 have = true;
                 ink_due |= changed;
                 let _ = frame.Close();
@@ -493,16 +534,16 @@ mod session {
                 if scene != Scene::default() && (changed || scene != drawn) {
                     layer.draw(&scene)?;
                     drawn = scene;
-                    if !shown {
-                        shown = true;
+                    if !*shown {
+                        *shown = true;
                         layer.show(true)?;
                         crate::timing::mark("live.first", started.elapsed().as_micros() as u64);
-                        let _ = app.emit_to(crate::window::LABEL, "bar:layer", ());
+                        let _ = app.emit_to(crate::window::LABEL, "bar:layer", true);
                     }
                 }
             }
-            if shown && started.elapsed() > TRIAL {
-                if let Some(trial) = trial {
+            if *shown && started.elapsed() > TRIAL {
+                if let Some(trial) = trial.as_mut().filter(|_| layer.has_middle()) {
                     trial.worked();
                 }
             }
@@ -656,6 +697,9 @@ mod tests {
         first.worked();
         let again = begin("1");
         assert!(again.allowed && again.proven);
+        begin("3");
+        Trial::settle();
+        assert!(begin("3").allowed, "ended without a crash");
         assert!(!Trial::begin(dir.join("no such folder").join("t.txt"), "1".into()).allowed, "can't be noted");
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(dwmapi().is_some());

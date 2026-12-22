@@ -4,8 +4,8 @@
 // change, so an animating list costs next to nothing. The maths is `lensShift` in glass.ts.
 import { BLUR, CLEAR, GLASS_INDEX, HOLD_DOWN, HOLD_UP, LENS_EDGE, LENS_SHIFT, LENS_SPREAD, LIGHT, RIM_BLUR, SATURATION, VEIL, ROW_EDGE, ROW_SHIFT, ROW_SPREAD, type Box } from "./glass";
 
-// Pixels as the back end hands them over, top row first or last.
-export type Picture = { width: number; height: number; bytes: Uint8Array; format: "bgr" | "bgra"; bottomFirst: boolean };
+// Pixels as the back end hands them over: blue, green, red, bottom row first.
+export type Picture = { width: number; height: number; bytes: Uint8Array };
 export type Scene = { darkInk: boolean; panel: { w: number; h: number; radius: number }; row: Box & { radius: number } };
 
 // The pane's size and its place in the bar window (CSS px): the window's
@@ -27,11 +27,10 @@ uniform vec2 size;
 uniform vec2 direction;
 uniform float sigma;
 uniform bool raw;
-uniform bool flip;
 out vec4 color;
 vec3 at(vec2 p) {
   vec2 uv = p / size;
-  if (raw && flip) uv.y = 1.0 - uv.y;
+  if (raw) uv.y = 1.0 - uv.y;
   vec3 c = texture(picture, uv).rgb;
   return raw ? c.bgr : c;
 }
@@ -254,8 +253,7 @@ export class GlassPane {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.source);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-    const [inner, format] = picture.format === "bgr" ? [gl.RGB8, gl.RGB] : [gl.RGBA8, gl.RGBA];
-    gl.texImage2D(gl.TEXTURE_2D, 0, inner, width, height, 0, format, gl.UNSIGNED_BYTE, picture.bytes);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB8, width, height, 0, gl.RGB, gl.UNSIGNED_BYTE, picture.bytes);
     if (this.softSize !== `${width}x${height}`) {
       for (const s of this.soft) {
         gl.deleteTexture(s.texture);
@@ -271,7 +269,6 @@ export class GlassPane {
     this.soften.use();
     gl.viewport(0, 0, width, height);
     gl.uniform2f(this.soften.at("size"), width, height);
-    gl.uniform1i(this.soften.at("flip"), picture.bottomFirst ? 1 : 0);
     const scale = width / (PANE.w + 2 * PANE.x);
     const pass = (from: WebGLTexture, to: Surface, sigma: number, down: boolean, raw: boolean) => {
       gl.bindFramebuffer(gl.FRAMEBUFFER, to.buffer);

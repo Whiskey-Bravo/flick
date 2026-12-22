@@ -1002,6 +1002,7 @@ const followInk = (brightness: number) => {
 const showLayer = (shown: boolean) => {
   if (live) live.shown = shown;
   if (pane) pane.canvas.style.visibility = shown ? "hidden" : "";
+  plainPicture.style.visibility = shown ? "hidden" : "";
   markGlass();
 };
 const endLive = () => {
@@ -1019,8 +1020,14 @@ webview?.addEventListener("sharedbufferreceived", (e) => {
   glassDrawn = "";
   followGlass();
 });
-listen("bar:layer", () => {
-  if (live) showLayer(true);
+listen<boolean>("bar:layer", (e) => {
+  if (!live) return;
+  showLayer(e.payload);
+  // Gone while the bar is open: the still picture is back, drawn as things are now.
+  if (!e.payload) {
+    glassDrawn = "";
+    followGlass();
+  }
 }).catch(listenFailed);
 listen<number>("bar:brightness", (e) => {
   if (live) followInk(e.payload);
@@ -1037,10 +1044,11 @@ const setBackdrop = async (id: number) => {
     return;
   }
   const file = await fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null);
-  // Hidden or shown again meanwhile, or live already: that picture is no longer the one.
-  if (backdropId !== id || live?.shown) return;
+  // Hidden or shown again meanwhile: that picture is no longer the one. Drawn
+  // even when the live layer was quicker, which may end before the bar hides.
+  if (backdropId !== id) return;
   const picture = file && bmpPixels(file);
-  pane.show(picture ? { ...picture, format: "bgr", bottomFirst: true } : null);
+  pane.show(picture ? picture : null);
   markGlass();
   glassDrawn = "";
   followGlass();
