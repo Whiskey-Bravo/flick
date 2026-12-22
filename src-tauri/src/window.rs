@@ -414,7 +414,7 @@ const GLASS_BAR_HEIGHT: f64 = 460.0;
 /// recorded, so the next call (the next reload) does it.
 pub fn set_glass(app: &AppHandle, on: bool) {
     if !on {
-        crate::live::stop();
+        crate::live::forget();
         crate::backdrop::clear();
     }
     if bar(app).is_none() {

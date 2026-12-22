@@ -968,10 +968,22 @@ const setInk = (dark: boolean) => {
   inkChanged = performance.now();
   paint();
 };
-// Lets the shared memory go. The pane must not hold on to a frame in it.
+// A live picture changes the ink at most twice a second; the last one counts.
+const INK_REST = 500;
+let inkTimer = 0;
+const followInk = (brightness: number) => {
+  clearTimeout(inkTimer);
+  const change = () => setInk(inkStaysDark(brightness, darkInk));
+  const rest = inkChanged + INK_REST - performance.now();
+  if (rest > 0) inkTimer = window.setTimeout(change, rest);
+  else change();
+};
+// Lets the shared memory go. The pane must not hold on to a frame in it, but
+// shows the last one until there is another picture or the bar hides.
 const endLive = () => {
   if (!live) return;
-  if (live.drawn) pane?.show(null);
+  if (live.drawn) pane?.release();
+  clearTimeout(inkTimer);
   webview?.releaseBuffer(live.memory);
   live = null;
 };
@@ -990,7 +1002,7 @@ const takeFrame = () => {
   }
   // The back end may write the next one.
   live.head[LIVE.seen] = seq;
-  if (performance.now() - inkChanged > 500) setInk(inkStaysDark(brightness, darkInk));
+  followInk(brightness);
 };
 webview?.addEventListener("sharedbufferreceived", (e) => {
   const glass = e.additionalData?.glass;

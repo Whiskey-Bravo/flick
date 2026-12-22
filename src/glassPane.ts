@@ -155,7 +155,7 @@ export class GlassPane {
     });
     this.canvas.addEventListener("webglcontextrestored", () => {
       this.start();
-      if (this.picture) this.show(this.picture);
+      if (this.picture?.bytes.length) this.show(this.picture);
       onRestored();
     });
     this.start();
@@ -226,6 +226,11 @@ export class GlassPane {
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     });
     if (this.last) this.draw(this.last);
+  }
+
+  // Lets the pixels go and keeps showing what was made of them.
+  release() {
+    if (this.picture) this.picture = { ...this.picture, bytes: new Uint8Array() };
   }
 
   draw(scene: Scene) {

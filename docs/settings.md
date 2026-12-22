@@ -30,7 +30,7 @@ Settings has an Appearance tab for how the bar looks and moves. The same choices
 **Glass.** The bar looks like a pane of glass: what is behind it shows through, softened, and bends at the rim. To do that, Flick takes a picture of the screen area behind the bar when the bar opens, and keeps it live while the bar is open.
 
 - Only that rectangle is used. The picture is kept in memory while the bar is open and dropped when it closes; it is never saved or sent anywhere. Other themes take no picture.
-- A video playing behind the bar keeps playing inside the pane. This needs a recent Windows 11 that can leave the bar itself out of the picture. On an older one, and while battery saver is on, the picture stays as it was when the bar opened.
+- A video playing behind the bar keeps playing inside the pane. This needs a recent Windows 11 that can leave the bar itself out of the picture. On an older one, on an HDR screen and when battery saver is on, the picture stays as it was when the bar opened.
 - With Windows' Transparency effects off the bar uses the dark look instead.
 - The text is dark over a light background and white over a dark one.
 - The Settings window uses the Dark colours under Glass.

@@ -103,7 +103,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// thread. If the last apartment in the process closed in between, COM would
 /// unload the WinRT server and that release would crash, so keep the MTA
 /// alive for the life of the process (once; never decremented).
-fn keep_com_loaded() {
+pub(crate) fn keep_com_loaded() {
     static ONCE: Once = Once::new();
     // SAFETY: plain process-wide COM usage count; the cookie is deliberately
     // never passed to CoDecrementMTAUsage.

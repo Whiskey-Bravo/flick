@@ -4,7 +4,8 @@
 //!
 //! The still picture of backdrop.rs comes first and stays wherever this can't
 //! run: Windows can't leave one window out of a capture, insists on its yellow
-//! border, or battery saver is on. Nothing here is reported to the user.
+//! border, the monitor shows HDR (whose bright places a capture would clip), or
+//! battery saver is on. Nothing here is reported to the user.
 //!
 //! Like the still picture, only the bar's own rectangle is copied out, only
 //! while the bar is open, and never to disk or anywhere else.
@@ -33,6 +34,8 @@ const INTERVAL: i64 = 166_667;
 const SEEN_POLL: Duration = Duration::from_millis(3);
 /// How often the bar's place is looked at while nothing changes behind it.
 const IDLE_POLL: Duration = Duration::from_millis(250);
+/// A page that has not taken a frame for this long can't draw it: nothing more is captured.
+const GIVE_UP: Duration = Duration::from_secs(5);
 
 enum Event {
     Frame,
@@ -69,6 +72,12 @@ pub fn stop() {
     }
 }
 
+/// Glass is off: also lets go of what is kept between shows.
+pub fn forget() {
+    stop();
+    session::forget();
+}
+
 fn current(id: u64) -> bool {
     CURRENT.load(Ordering::SeqCst) == id
 }
@@ -86,21 +95,39 @@ enum End {
     Moved,
 }
 
-/// Where `bar` lies on `monitor`, in the monitor's own pixels; `None` when a
-/// part of it is outside.
-fn place_on(monitor: RECT, bar: RECT) -> Option<(u32, u32)> {
-    let inside = bar.left >= monitor.left && bar.top >= monitor.top && bar.right <= monitor.right && bar.bottom <= monitor.bottom;
-    (inside && bar.right > bar.left && bar.bottom > bar.top)
-        .then(|| ((bar.left - monitor.left) as u32, (bar.top - monitor.top) as u32))
+/// The part of the bar window that is on the monitor (at high scaling the
+/// window's empty lower end can reach below it).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Piece {
+    /// Its corner in the monitor's pixels, and in the window's.
+    on_monitor: (u32, u32),
+    in_window: (u32, u32),
+    size: (u32, u32),
 }
 
-/// Copies `to.len() / row` rows of `row` bytes from `from`, whose rows are
-/// `pitch` bytes apart. False when they were the same already.
-fn copy_changed(to: &mut [u8], from: &[u8], row: usize, pitch: usize) -> bool {
+/// `None` when no part of `bar` is on `monitor`.
+fn piece_on(monitor: RECT, bar: RECT) -> Option<Piece> {
+    let (left, top) = (bar.left.max(monitor.left), bar.top.max(monitor.top));
+    let (right, bottom) = (bar.right.min(monitor.right), bar.bottom.min(monitor.bottom));
+    (right > left && bottom > top).then(|| Piece {
+        on_monitor: ((left - monitor.left) as u32, (top - monitor.top) as u32),
+        in_window: ((left - bar.left) as u32, (top - bar.top) as u32),
+        size: ((right - left) as u32, (bottom - top) as u32),
+    })
+}
+
+/// Copies `piece` from `from`, whose rows are `pitch` bytes apart, to its
+/// place in the window's pixels `to`, `width` pixels wide. False when they
+/// were the same already.
+fn copy_changed(to: &mut [u8], width: u32, from: &[u8], pitch: usize, piece: Piece) -> bool {
+    let row = piece.size.0 as usize * 4;
+    let start = piece.in_window.0 as usize * 4;
+    let lines = to.chunks_exact_mut(width as usize * 4).skip(piece.in_window.1 as usize);
     let mut changed = false;
-    for (line, new) in to.chunks_exact_mut(row).zip(from.chunks(pitch)) {
-        if line != &new[..row] {
-            line.copy_from_slice(&new[..row]);
+    for (line, new) in lines.zip(from.chunks(pitch)).take(piece.size.1 as usize) {
+        let (line, new) = (&mut line[start..start + row], &new[..row]);
+        if line != new {
+            line.copy_from_slice(new);
             changed = true;
         }
     }
@@ -210,8 +237,8 @@ mod session {
     use windows::Win32::Foundation::{E_FAIL, HMODULE};
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput6};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
     use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
@@ -220,11 +247,59 @@ mod session {
     use windows::UI::WindowId;
 
     pub(super) fn run(app: &AppHandle, id: u64, send: &Sender<Event>, events: &mpsc::Receiver<Event>) -> windows::core::Result<End> {
+        // The capture classes stay remembered by their address for the life of
+        // the process, so COM must not unload them when this thread ends.
+        crate::cliphistory::keep_com_loaded();
         // SAFETY: paired with the uninitialize below, after everything made in between is gone.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED)? };
         let end = capture(app, id, send, events);
+        if end.is_err() {
+            // Perhaps the graphics card was reset: begin afresh next time.
+            forget();
+        }
         unsafe { RoUninitialize() };
         end
+    }
+
+    /// What one monitor's captures are made with. Kept from show to show:
+    /// Windows holds on to a few handles for each new one, and making them
+    /// takes most of the time to the first frame.
+    #[derive(Clone)]
+    struct Tools {
+        monitor: isize,
+        area: RECT,
+        device: ID3D11Device,
+        direct: IDirect3DDevice,
+        item: GraphicsCaptureItem,
+    }
+
+    // SAFETY: a Direct3D 11 device is free-threaded, its WinRT wrapper and the
+    // capture item are agile, and `keep_com_loaded` keeps their apartment
+    // alive when the thread that made them ends.
+    unsafe impl Send for Tools {}
+
+    static KEPT: Mutex<Option<Tools>> = Mutex::new(None);
+
+    pub(super) fn forget() {
+        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The tools for `monitor`, which covers `area`. An error when it shows HDR.
+    fn tools(monitor: HMONITOR, area: RECT) -> windows::core::Result<Tools> {
+        let card = card_of(monitor)?;
+        let mut kept = KEPT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tools) = kept.as_ref().filter(|t| (t.monitor, t.area) == (monitor.0 as isize, area)) {
+            return Ok(tools.clone());
+        }
+        let device = device_on(card)?;
+        // SAFETY: plain calls on objects this function owns.
+        let (direct, item) = unsafe {
+            let dxgi: IDXGIDevice = device.cast()?;
+            let direct: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
+            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+            (direct, interop.CreateForMonitor::<GraphicsCaptureItem>(monitor)?)
+        };
+        Ok(kept.insert(Tools { monitor: monitor.0 as isize, area, device, direct, item }).clone())
     }
 
     /// Closes the capture however the function using it ends.
@@ -247,17 +322,12 @@ mod session {
         let hwnd = HWND(window.hwnd().map_err(|_| failed())?.0 as _);
         let (monitor, area) = monitor_of(hwnd).ok_or_else(failed)?;
         let bar = rect_of(hwnd).ok_or_else(failed)?;
-        place_on(area, bar).ok_or_else(failed)?;
+        piece_on(area, bar).ok_or_else(failed)?;
         let (width, height) = ((bar.right - bar.left) as u32, (bar.bottom - bar.top) as u32);
 
-        let device = device_for(monitor)?;
-        // SAFETY: plain calls on objects this function owns.
-        let (context, direct, item) = unsafe {
-            let dxgi: IDXGIDevice = device.cast()?;
-            let direct: IDirect3DDevice = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-            let interop = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
-            (device.GetImmediateContext()?, direct, interop.CreateForMonitor::<GraphicsCaptureItem>(monitor)?)
-        };
+        let Tools { device, direct, item, .. } = tools(monitor, area)?;
+        // SAFETY: a plain call.
+        let context = unsafe { device.GetImmediateContext()? };
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&direct, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -281,7 +351,7 @@ mod session {
         }
         open.session.StartCapture()?;
 
-        let (mut waiting, mut seq) = (false, 0u32);
+        let (mut waiting, mut seq, mut handed) = (false, 0u32, Instant::now());
         loop {
             match events.recv_timeout(if waiting { SEEN_POLL } else { IDLE_POLL }) {
                 Ok(Event::Frame) => waiting = true,
@@ -295,18 +365,24 @@ mod session {
             if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != (width, height) || monitor_of(hwnd) != Some((monitor, area)) {
                 return Ok(End::Moved);
             }
-            let Some(place) = place_on(area, now) else { continue };
-            if !waiting || !shared.taken() {
+            if !shared.taken() {
+                if handed.elapsed() > GIVE_UP {
+                    return Ok(End::Stopped);
+                }
+                continue;
+            }
+            if !waiting {
                 continue;
             }
             waiting = false;
+            let Some(piece) = piece_on(area, now) else { continue };
             let Some(frame) = newest(&open.pool) else { continue };
             let content = frame.ContentSize()?;
             if (content.Width, content.Height) != (size.Width, size.Height) {
                 return Ok(End::Moved);
             }
             let step = crate::timing::span("live.frame");
-            let brightness = take_over(&context, &staging, &frame, place, (width, height), &mut shared)?;
+            let brightness = take_over(&context, &staging, &frame, piece, width, &mut shared)?;
             drop(step);
             let _ = frame.Close();
             // The rest of the screen changed, not what is behind the bar.
@@ -317,6 +393,7 @@ mod session {
             }
             shared.write(BRIGHTNESS, u32::from(brightness));
             shared.write(SEQ, seq);
+            handed = Instant::now();
             let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
         }
     }
@@ -337,16 +414,28 @@ mod session {
         }
     }
 
-    /// A device on the graphics card that drives `monitor`, so that no frame
-    /// has to cross from one card to another; the default card otherwise.
-    fn device_for(monitor: HMONITOR) -> windows::core::Result<ID3D11Device> {
-        // SAFETY: plain enumeration; the device is written to the local.
+    /// The graphics card that drives `monitor`, so that no frame has to cross
+    /// from one card to another. An error when the monitor shows HDR.
+    fn card_of(monitor: HMONITOR) -> windows::core::Result<Option<IDXGIAdapter>> {
+        // SAFETY: plain enumeration.
         unsafe {
             let cards: IDXGIFactory1 = CreateDXGIFactory1()?;
-            let drives = |card: &IDXGIAdapter| {
-                (0..).map_while(|n| card.EnumOutputs(n).ok()).any(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor))
+            let output_of = |card: &IDXGIAdapter| {
+                (0..).map_while(|n| card.EnumOutputs(n).ok()).find(|o| o.GetDesc().is_ok_and(|d| d.Monitor == monitor))
             };
-            let card = (0..).map_while(|n| cards.EnumAdapters(n).ok()).find(drives);
+            let found = (0..).map_while(|n| cards.EnumAdapters(n).ok()).find_map(|card| output_of(&card).map(|o| (card, o)));
+            let hdr = found.as_ref().and_then(|(_, o)| o.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok());
+            if hdr.is_some_and(|d| d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) {
+                return Err(E_FAIL.into());
+            }
+            Ok(found.map(|(card, _)| card))
+        }
+    }
+
+    /// A device on `card`, or on the default one.
+    fn device_on(card: Option<IDXGIAdapter>) -> windows::core::Result<ID3D11Device> {
+        // SAFETY: the device is written to the local.
+        unsafe {
             let kind = if card.is_some() { D3D_DRIVER_TYPE_UNKNOWN } else { D3D_DRIVER_TYPE_HARDWARE };
             let mut device = None;
             D3D11CreateDevice(
@@ -429,28 +518,31 @@ mod session {
         Some(frame)
     }
 
-    /// Copies the piece at `place` out of `frame` into the shared memory. Its
+    /// Copies `piece` out of `frame` into the shared memory. Its
     /// brightness, or `None` when nothing in it has changed.
     fn take_over(
         context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, frame: &Direct3D11CaptureFrame,
-        (x, y): (u32, u32), (width, height): (u32, u32), shared: &mut Shared,
+        piece: Piece, width: u32, shared: &mut Shared,
     ) -> windows::core::Result<Option<u8>> {
-        let piece = D3D11_BOX { left: x, top: y, front: 0, right: x + width, bottom: y + height, back: 1 };
-        let row = width as usize * 4;
-        // SAFETY: the piece lies inside the frame (`place_on`, unchanged size)
-        // and is as large as `staging`; the mapping holds `RowPitch` bytes for
-        // each row but the last, which holds at least `row`.
+        let ((x, y), (w, h)) = (piece.on_monitor, piece.size);
+        let cut = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+        // SAFETY: the piece lies inside the frame (`piece_on`, unchanged size)
+        // and is no larger than `staging`; the mapping holds `RowPitch` bytes for
+        // each row but the last, which holds at least the piece's.
         unsafe {
             let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
             let screen: ID3D11Texture2D = surface.GetInterface()?;
-            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &screen, 0, Some(&piece));
+            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &screen, 0, Some(&cut));
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
-            let from = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (height as usize - 1) + row);
-            let changed = copy_changed(shared.pixels(), from, row, pitch);
+            let from = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + w as usize * 4);
+            let changed = copy_changed(shared.pixels(), width, from, pitch, piece);
             context.Unmap(staging, 0);
-            Ok(changed.then(|| crate::backdrop::mean_brightness(shared.pixels())))
+            // Only of the rows that are on the monitor; the others stay black.
+            let line = width as usize * 4;
+            let rows = piece.in_window.1 as usize * line..(piece.in_window.1 + h) as usize * line;
+            Ok(changed.then(|| crate::backdrop::mean_brightness(&shared.pixels()[rows])))
         }
     }
 }
@@ -464,24 +556,30 @@ mod tests {
         // Two rows of 4 bytes, 6 apart in the source; the last one is not padded.
         let from = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8];
         let mut to = [0; 8];
-        assert!(copy_changed(&mut to, &from, 4, 6));
+        let all = Piece { on_monitor: (0, 0), in_window: (0, 0), size: (1, 2) };
+        assert!(copy_changed(&mut to, 1, &from, 6, all));
         assert_eq!(to, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert!(!copy_changed(&mut to, &from, 4, 6), "the same picture again is no news");
+        assert!(!copy_changed(&mut to, 1, &from, 6, all), "the same picture again is no news");
         to[7] = 0;
-        assert!(copy_changed(&mut to, &from, 4, 6));
+        assert!(copy_changed(&mut to, 1, &from, 6, all));
         assert_eq!(to[7], 8);
+        // One pixel of a window of 2 x 2, at its lower right.
+        let mut to = [0; 16];
+        assert!(copy_changed(&mut to, 2, &from, 6, Piece { on_monitor: (0, 0), in_window: (1, 1), size: (1, 1) }));
+        assert_eq!(to, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
     }
 
     #[test]
-    fn the_bar_is_found_on_its_monitor_only_when_all_of_it_is_there() {
+    fn the_part_of_the_bar_on_its_monitor_is_found() {
         let r = |left, top, right, bottom| RECT { left, top, right, bottom };
         // A second monitor left of the first one.
         let monitor = r(-1920, 0, 0, 1080);
-        assert_eq!(place_on(monitor, r(-1300, 200, -620, 660)), Some((620, 200)));
-        assert_eq!(place_on(monitor, monitor), Some((0, 0)));
-        assert_eq!(place_on(monitor, r(-300, 200, 380, 660)), None, "half on the other one");
-        assert_eq!(place_on(monitor, r(-1300, 900, -620, 1360)), None, "below the edge");
-        assert_eq!(place_on(monitor, r(-5, 5, -5, 5)), None);
+        let piece = |on_monitor, in_window, size| Some(Piece { on_monitor, in_window, size });
+        assert_eq!(piece_on(monitor, r(-1300, 200, -620, 660)), piece((620, 200), (0, 0), (680, 460)));
+        assert_eq!(piece_on(monitor, r(-1300, 900, -620, 1360)), piece((620, 900), (0, 0), (680, 180)), "200% scaling");
+        assert_eq!(piece_on(monitor, r(-2000, -10, -1320, 450)), piece((0, 0), (80, 10), (600, 450)));
+        assert_eq!(piece_on(monitor, r(0, 200, 680, 660)), None, "on the other one");
+        assert_eq!(piece_on(monitor, r(-5, 5, -5, 5)), None);
     }
 
     #[test]
