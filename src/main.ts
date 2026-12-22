@@ -3,8 +3,8 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DARK, DEFAULT_APPEARANCE, GLASS_DARK_INK, applyAppearance, layoutHeight, menuViewHeight, svgDataUrl, themedSvg, type Appearance } from "./appearance";
-import { bmpPixels, boxWithin, inkIsDark, inkStaysDark, LIVE, type Box } from "./glass";
-import { GlassPane } from "./glassPane";
+import { bmpPixels, boxWithin, inkIsDark, inkStaysDark, LAYER, type Box } from "./glass";
+import { GlassPane, PANE } from "./glassPane";
 import { HIGHLIGHT, LIST, pressed, settled, stepSpring, stretch, type Spring } from "./spring";
 import { builtinName, fallbackName, forgetFailedIcons, pickIconSrc, serverUrl } from "./icons";
 import {
@@ -185,6 +185,9 @@ let pane: GlassPane | null = null;
 const plainPicture = document.createElement("i");
 let glassRadii = { panel: 0, row: 0 };
 let glassDrawn = "";
+// Where the page tells the live layer what to draw, while there is one.
+type Live = { memory: ArrayBuffer; head: Uint32Array; numbers: Float32Array; shown: boolean };
+let live: Live | null = null;
 let glassFrame = 0;
 // Frames in a row without a move, after which the watching stops.
 let glassStill = 0;
@@ -200,11 +203,23 @@ function drawGlass(): boolean {
   const h = panel.clientHeight;
   // The moving highlight, or the selected row itself when animations are off.
   const piece = marker.offsetWidth > 0 ? marker : list.querySelector(".result.selected");
-  const at = piece ? boxWithin(boxOf(panel), w, boxOf(piece)) : { x: 0, y: 0, w: 0, h: 0 };
-  const key = [window.devicePixelRatio, w, h, at.x.toFixed(2), at.y.toFixed(2), at.w.toFixed(2), at.h.toFixed(2)].join();
+  const on = boxOf(panel);
+  const at = piece ? boxWithin(on, w, boxOf(piece)) : { x: 0, y: 0, w: 0, h: 0 };
+  // The opening animation moves, scales and fades the panel; the canvas goes
+  // along by itself, the layer has to be told.
+  const place = [on.x, on.y, w > 0 ? on.w / w : 1, Number(getComputedStyle(panel).opacity)];
+  const row = [at.x, at.y, at.w, at.h];
+  const ratio = window.devicePixelRatio || 1;
+  const numbers = [ratio, darkInk ? 1 : 0, ...place, w, h, glassRadii.panel, ...row, glassRadii.row, PANE.x, PANE.y];
+  const key = numbers.map((n) => n.toFixed(2)).join();
   if (key === glassDrawn) return false;
   glassDrawn = key;
-  pane.draw({ darkInk, panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
+  if (live) {
+    live.head[LAYER.version]++;
+    live.numbers.set(numbers);
+    live.head[LAYER.version]++;
+  }
+  if (!live?.shown) pane.draw({ darkInk, panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
   return true;
 }
 // Draws now and keeps up with whatever is animating (springs or CSS alike)
@@ -213,18 +228,23 @@ function followGlass() {
   if (!pane || !glassOn()) return;
   glassStill = 0;
   drawGlass();
+  if (live && live.head[LAYER.moving] === 0) {
+    live.head[LAYER.moving] = 1;
+    invoke("glass_moves").catch(() => {});
+  }
   if (!glassFrame) glassFrame = requestAnimationFrame(glassStep);
 }
 function glassStep() {
   glassStill = drawGlass() ? 0 : glassStill + 1;
   glassFrame = glassStill < 12 ? requestAnimationFrame(glassStep) : 0;
+  if (!glassFrame && live) live.head[LAYER.moving] = 0;
 }
 new ResizeObserver(followGlass).observe(panel);
 // Another scale (a setting, another monitor) needs a sharper or smaller drawing.
 window.addEventListener("resize", followGlass);
 // The shader lights the rims itself; styles.css does it only where the pane is empty.
 function markGlass() {
-  document.documentElement.dataset.lens = String(pane?.drawing ?? false);
+  document.documentElement.dataset.lens = String(live?.shown || pane?.drawing || false);
 }
 function themeGlass() {
   if (!glassOn()) return;
@@ -233,8 +253,6 @@ function themeGlass() {
       markGlass();
       glassDrawn = "";
       followGlass();
-      // A live frame that came while there was nothing to draw it with.
-      takeFrame();
     });
     glassLayers[0].append(pane.canvas, plainPicture);
   }
@@ -959,13 +977,9 @@ invoke<Appearance>("appearance").then(themed, () => {});
 // before each show and says so here; the glass pane draws it. It is let go
 // when the bar hides.
 let backdropId = 0;
-// The live picture (live.rs), which takes over from the still one: memory
-// shared with the back end, and whether a frame of it has been drawn.
-type Live = { memory: ArrayBuffer; head: Uint32Array; width: number; height: number; drawn: boolean };
-type SharedBufferEvent = { getBuffer: () => ArrayBuffer; additionalData?: { glass?: { width: number; height: number } } };
+type SharedBufferEvent = { getBuffer: () => ArrayBuffer; additionalData?: { glass?: boolean } };
 type WebView = { addEventListener: (type: "sharedbufferreceived", listener: (e: SharedBufferEvent) => void) => void; releaseBuffer: (b: ArrayBuffer) => void };
 const webview = (window as unknown as { chrome?: { webview?: WebView } }).chrome?.webview;
-let live: Live | null = null;
 let inkChanged = 0;
 const setInk = (dark: boolean) => {
   if (dark === darkInk) return;
@@ -983,71 +997,34 @@ const followInk = (brightness: number) => {
   if (rest > 0) inkTimer = window.setTimeout(change, rest);
   else change();
 };
-// Lets the shared memory go. The pane must not hold on to a frame in it, but
-// shows the last one until there is another picture or the bar hides.
+// The live picture is drawn by the back end in a layer under the page
+// (live.rs); the canvas, which has the still one, is out of the way from then on.
+const showLayer = (shown: boolean) => {
+  if (live) live.shown = shown;
+  if (pane) pane.canvas.style.visibility = shown ? "hidden" : "";
+  markGlass();
+};
 const endLive = () => {
   if (!live) return;
-  if (live.drawn) pane?.release();
+  showLayer(false);
   clearTimeout(inkTimer);
   webview?.releaseBuffer(live.memory);
   live = null;
 };
-const canTake = (): boolean => live !== null && pane !== null && pane.works && glassOn();
-// Draws the newest frame; false when there is none that is new.
-const takeFrame = (): boolean => {
-  if (!live || !pane || !canTake()) return false;
-  const seq = live.head[LIVE.seq];
-  if (seq === live.head[LIVE.seen]) return false;
-  const { memory, width, height } = live;
-  const slot = seq % LIVE.slots;
-  const size = width * height * 4;
-  const bytes = new Uint8Array(memory, LIVE.header + slot * size, size);
-  const brightness = live.head[LIVE.brightness + slot];
-  pane.show({ width, height, bytes, format: "bgra", bottomFirst: false });
-  if (!live.drawn) {
-    live.drawn = true;
-    markGlass();
-    glassDrawn = "";
-    followGlass();
-  }
-  live.head[LIVE.seen] = seq;
-  followInk(brightness);
-  return true;
-};
-// While something moves behind the bar the newest frame is taken right before
-// the page draws, which no message from the back end could be in time for.
-// After a while without one the page sleeps until it is told of the next.
-let liveFrame = 0;
-let liveStill = 0;
-const liveStep = () => {
-  liveFrame = 0;
-  if (!live) return;
-  liveStill = takeFrame() ? 0 : liveStill + 1;
-  if (liveStill < 20) {
-    liveFrame = requestAnimationFrame(liveStep);
-    return;
-  }
-  live.head[LIVE.awake] = 0;
-  // One that came at the last moment.
-  if (canTake() && live.head[LIVE.seq] !== live.head[LIVE.seen]) wakeLive();
-};
-const wakeLive = () => {
-  if (!live) return;
-  live.head[LIVE.awake] = 1;
-  liveStill = 0;
-  takeFrame();
-  if (!liveFrame) liveFrame = requestAnimationFrame(liveStep);
-};
 webview?.addEventListener("sharedbufferreceived", (e) => {
-  const glass = e.additionalData?.glass;
-  if (!glass) return;
+  if (!e.additionalData?.glass) return;
   endLive();
   const memory = e.getBuffer();
-  live = { memory, head: new Uint32Array(memory, 0, LIVE.header / 4), ...glass, drawn: false };
-  // The first frame may be in it already.
-  wakeLive();
+  live = { memory, head: new Uint32Array(memory, 0, LAYER.numbers), numbers: new Float32Array(memory, LAYER.numbers * 4, LAYER.count), shown: false };
+  glassDrawn = "";
+  followGlass();
 });
-listen("bar:frame", wakeLive).catch(listenFailed);
+listen("bar:layer", () => {
+  if (live) showLayer(true);
+}).catch(listenFailed);
+listen<number>("bar:brightness", (e) => {
+  if (live) followInk(e.payload);
+}).catch(listenFailed);
 const setBackdrop = async (id: number) => {
   endLive();
   backdropId = id;
@@ -1061,7 +1038,7 @@ const setBackdrop = async (id: number) => {
   }
   const file = await fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null);
   // Hidden or shown again meanwhile, or live already: that picture is no longer the one.
-  if (backdropId !== id || live?.drawn) return;
+  if (backdropId !== id || live?.shown) return;
   const picture = file && bmpPixels(file);
   pane.show(picture ? { ...picture, format: "bgr", bottomFirst: true } : null);
   markGlass();

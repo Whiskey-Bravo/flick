@@ -10,12 +10,10 @@
 //! Like the still picture, only the bar's own rectangle is copied out, only
 //! while the bar is open, and never to disk or anywhere else.
 //!
-//! The shared memory is a header of u32 (`SEQ` the number of the newest frame,
-//! `SEEN` the last one the page took over, `AWAKE` 1 while the page looks for
-//! frames by itself, `BRIGHTNESS` one per slot), then `SLOTS` pictures of
-//! top-down BGRA rows. Frame n is in slot n % `SLOTS`, so neither side ever
-//! waits for the other: the page takes the newest, in far less time than it
-//! takes to write the two that come before its slot's turn again.
+//! glass_layer.rs draws the picture under the page. The page says where the
+//! panel and the selected row are through a little memory the two share: u32
+//! `VERSION` (odd while the page writes), u32 `MOVING` (1 while something in
+//! the page moves), then the numbers of `Scene` as f32.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -23,25 +21,29 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter, Manager};
+
+use crate::glass_layer::{Layer, Scene};
 use windows::Win32::Foundation::{HWND, RECT};
 
-const HEADER: usize = 32;
-const SEQ: usize = 0;
-const SEEN: usize = 1;
-const AWAKE: usize = 2;
-const BRIGHTNESS: usize = 3;
-const SLOTS: usize = 3;
+const VERSION: usize = 0;
+const MOVING: usize = 1;
+/// The first of the page's numbers, in words, and how many there are.
+const NUMBERS: usize = 4;
+const COUNT: usize = 16;
+const SIZE: usize = (NUMBERS + COUNT) * 4;
 
 /// The least time between frames, in the 100 ns units Windows counts in:
 /// every frame of a 60 Hz screen, every second one at 144 Hz.
 const INTERVAL: i64 = 100_000;
 /// How often the bar's place is looked at while nothing changes behind it.
 const IDLE_POLL: Duration = Duration::from_millis(250);
-/// A page that has not taken a frame for this long can't draw it: nothing more is captured.
-const GIVE_UP: Duration = Duration::from_secs(5);
+/// How often the page is told how bright the picture is, at most.
+const INK_POLL: Duration = Duration::from_millis(200);
 
 enum Event {
     Frame,
+    /// Something in the page began to move.
+    Wake,
     Stop,
 }
 
@@ -72,6 +74,15 @@ pub fn stop() {
     CURRENT.fetch_add(1, Ordering::SeqCst);
     if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = running.send(Event::Stop);
+    }
+}
+
+/// The panel or the selected row began to move: the layer keeps up with the
+/// page until it says that nothing moves any more.
+#[tauri::command]
+pub fn glass_moves() {
+    if let Some(running) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        let _ = running.send(Event::Wake);
     }
 }
 
@@ -119,77 +130,47 @@ fn piece_on(monitor: RECT, bar: RECT) -> Option<Piece> {
     })
 }
 
-impl Piece {
-    /// The bytes of the piece within a row of the window.
-    fn columns(&self) -> std::ops::Range<usize> {
-        let start = self.in_window.0 as usize * 4;
-        start..start + self.size.0 as usize * 4
-    }
-
-    /// Whether the window's pixels `old`, `width` pixels wide, show at the
-    /// piece's place what is in `new`, whose rows are `pitch` bytes apart.
-    fn is_in(&self, old: &[u8], width: u32, new: &[u8], pitch: usize) -> bool {
-        let at = self.columns();
-        let lines = old.chunks_exact(width as usize * 4).skip(self.in_window.1 as usize);
-        lines.zip(new.chunks(pitch)).take(self.size.1 as usize).all(|(old, new)| old[at.clone()] == new[..at.len()])
-    }
-
-    /// Copies `new` to the piece's place in `to`; see `is_in`.
-    fn copy(&self, to: &mut [u8], width: u32, new: &[u8], pitch: usize) {
-        let at = self.columns();
-        let lines = to.chunks_exact_mut(width as usize * 4).skip(self.in_window.1 as usize);
-        for (to, new) in lines.zip(new.chunks(pitch)).take(self.size.1 as usize) {
-            to[at.clone()].copy_from_slice(&new[..at.len()]);
-        }
-    }
-}
-
 /// The memory shared with the page. It belongs to the WebView and is let go
 /// on the main thread when this is dropped.
 struct Shared {
     app: AppHandle,
     id: u64,
     at: *mut u8,
-    /// Bytes of one picture.
-    pixels: usize,
 }
 
 impl Shared {
-    fn word(&self, index: usize) -> *mut u32 {
-        // SAFETY: the header's words are inside the memory, which is page aligned.
-        unsafe { self.at.cast::<u32>().add(index) }
+    fn read(&self, word: usize) -> u32 {
+        // SAFETY: inside the memory, which is page aligned; the page may write
+        // at any time, hence volatile.
+        unsafe { self.at.cast::<u32>().add(word).read_volatile() }
     }
 
-    fn read(&self, index: usize) -> u32 {
-        // SAFETY: see `word`; the page may write at any time, hence volatile.
-        unsafe { self.word(index).read_volatile() }
+    /// What the page last said, or `None` while it is writing or before it has.
+    fn scene(&self, size: (u32, u32)) -> Option<Scene> {
+        let version = self.read(VERSION);
+        if version == 0 || version % 2 == 1 {
+            return None;
+        }
+        std::sync::atomic::fence(Ordering::Acquire);
+        let n: [f32; COUNT] = std::array::from_fn(|i| f32::from_bits(self.read(NUMBERS + i)));
+        std::sync::atomic::fence(Ordering::Acquire);
+        (self.read(VERSION) == version).then(|| scene(n, size))
     }
+}
 
-    fn write(&self, index: usize, value: u32) {
-        std::sync::atomic::fence(Ordering::Release);
-        // SAFETY: see `word`.
-        unsafe { self.word(index).write_volatile(value) }
-    }
-
-    fn taken(&self) -> bool {
-        self.read(SEEN) == self.read(SEQ)
-    }
-
-    fn slot(&self, frame: u32) -> *mut u8 {
-        // SAFETY: `SLOTS` pictures follow the header.
-        unsafe { self.at.add(HEADER + frame as usize % SLOTS * self.pixels) }
-    }
-
-    /// The pixels of the newest frame.
-    fn newest(&self) -> &[u8] {
-        // SAFETY: see `slot`; nobody writes to this one, the page only reads.
-        unsafe { std::slice::from_raw_parts(self.slot(self.read(SEQ)), self.pixels) }
-    }
-
-    /// Where the next frame goes.
-    fn next(&mut self) -> &mut [u8] {
-        // SAFETY: see `slot`; not the newest one's, which is all the page reads.
-        unsafe { std::slice::from_raw_parts_mut(self.slot(self.read(SEQ).wrapping_add(1)), self.pixels) }
+/// The page's numbers (`tellLayer` in main.ts) for a window of `size` screen px.
+fn scene(n: [f32; COUNT], size: (u32, u32)) -> Scene {
+    let ratio = n[0].max(0.1);
+    Scene {
+        window: [size.0 as f32 / ratio, size.1 as f32 / ratio],
+        ratio,
+        dark_ink: n[1],
+        place: [n[2], n[3], n[4].max(0.01), n[5]],
+        panel: [n[6], n[7], n[8], 0.0],
+        row: [n[9], n[10], n[11], n[12]],
+        row_radius: n[13],
+        origin: [n[14], n[15]],
+        ..Default::default()
     }
 }
 
@@ -257,9 +238,10 @@ mod session {
     use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
     use windows::Graphics::DirectX::{Direct3D11::IDirect3DDevice, DirectXPixelFormat};
     use windows::Win32::Foundation::{E_FAIL, HMODULE};
+    use windows::Win32::Graphics::Dwm::DwmFlush;
     use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_UNKNOWN};
     use windows::Win32::Graphics::Direct3D11::*;
-    use windows::Win32::Graphics::Dxgi::Common::{DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter, IDXGIDevice, IDXGIFactory1, IDXGIOutput6};
     use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
@@ -302,8 +284,19 @@ mod session {
 
     static KEPT: Mutex<Option<Tools>> = Mutex::new(None);
 
+    /// The layer, kept with the device it is made on. Held by the one session
+    /// that runs: the next waits here until the one before has let go.
+    struct Kept(isize, Layer);
+    // SAFETY: as for `Tools`; the lock lets one thread at a time use its context.
+    unsafe impl Send for Kept {}
+    static LAYER: Mutex<Option<Kept>> = Mutex::new(None);
+
     pub(super) fn forget() {
         *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        // In use: the session that has it lets it go itself when it fails.
+        if let Ok(mut layer) = LAYER.try_lock() {
+            *layer = None;
+        }
     }
 
     /// The tools for `monitor`, which covers `area`. An error when it shows HDR.
@@ -348,8 +341,6 @@ mod session {
         let (width, height) = ((bar.right - bar.left) as u32, (bar.bottom - bar.top) as u32);
 
         let Tools { device, direct, item, .. } = tools(monitor, area)?;
-        // SAFETY: a plain call.
-        let context = unsafe { device.GetImmediateContext()? };
         let size = item.Size()?;
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&direct, DirectXPixelFormat::B8G8R8A8UIntNormalized, 2, size)?;
         let session = pool.CreateCaptureSession(&item)?;
@@ -366,58 +357,99 @@ mod session {
             Ok(())
         }))?;
 
-        let mut shared = share(app, id, width, height).ok_or_else(failed)?;
-        let staging = staging(&device, width, height)?;
+        let shared = share(app, id).ok_or_else(failed)?;
+        let mut kept = LAYER.lock().unwrap_or_else(|e| e.into_inner());
         if !current(id) {
             return Ok(End::Stopped);
         }
+        let on = device.as_raw() as isize;
+        if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height)) {
+            // The window has room for one layer: the old one goes first.
+            *kept = None;
+            *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height))?));
+        }
+        let layer = &mut kept.as_mut().ok_or_else(failed)?.1;
         open.session.StartCapture()?;
+        let end = follow(app, id, events, &open.pool, layer, &shared, (hwnd, monitor, area, size), started);
+        // Off the window, so that the next show does not begin with this picture.
+        let _ = layer.show(false);
+        end
+    }
 
-        let (mut seq, mut seen_at) = (0u32, Instant::now());
+    /// Keeps the layer up to date until the bar hides.
+    #[allow(clippy::too_many_arguments)]
+    fn follow(
+        app: &AppHandle, id: u64, events: &mpsc::Receiver<Event>, pool: &Direct3D11CaptureFramePool, layer: &mut Layer,
+        shared: &Shared, (hwnd, monitor, area, size): (HWND, HMONITOR, RECT, windows::Graphics::SizeInt32), started: Instant,
+    ) -> windows::core::Result<End> {
+        let failed = || windows::core::Error::from(E_FAIL);
+        let (mut have, mut shown, mut drawn) = (false, false, Scene::default());
+        let (mut told, mut told_at, mut ink_due) = (None, Instant::now(), false);
         loop {
-            let arrived = match events.recv_timeout(IDLE_POLL) {
-                Ok(Event::Frame) => true,
-                Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Stopped),
-                Err(RecvTimeoutError::Timeout) => false,
-            };
+            let moving = have && shared.read(MOVING) == 1;
+            let mut arrived = false;
+            if moving {
+                // Once per picture Windows makes.
+                // SAFETY: no arguments.
+                let _ = unsafe { DwmFlush() };
+            } else {
+                match events.recv_timeout(if ink_due { INK_POLL } else { IDLE_POLL }) {
+                    Ok(Event::Frame) => arrived = true,
+                    Ok(Event::Wake) | Err(RecvTimeoutError::Timeout) => {}
+                    Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Stopped),
+                }
+            }
+            for event in events.try_iter() {
+                match event {
+                    Event::Frame => arrived = true,
+                    Event::Wake => {}
+                    Event::Stop => return Ok(End::Stopped),
+                }
+            }
             if !current(id) {
                 return Ok(End::Stopped);
             }
             let now = rect_of(hwnd).ok_or_else(failed)?;
-            if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != (width, height) || monitor_of(hwnd) != Some((monitor, area)) {
+            if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != layer.size || monitor_of(hwnd) != Some((monitor, area)) {
                 return Ok(End::Moved);
             }
-            if shared.taken() {
-                seen_at = Instant::now();
-            } else if seen_at.elapsed() > GIVE_UP {
-                return Ok(End::Stopped);
-            } else if !arrived {
-                // It went to sleep just as the last frame came.
-                let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
+            let mut changed = false;
+            if let Some((frame, piece)) = arrived.then(|| newest(pool)).flatten().zip(piece_on(area, now)) {
+                let content = frame.ContentSize()?;
+                if (content.Width, content.Height) != (size.Width, size.Height) {
+                    return Ok(End::Moved);
+                }
+                let _step = crate::timing::span("live.frame");
+                let ((x, y), (w, h)) = (piece.on_monitor, piece.size);
+                let cut = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
+                // SAFETY: a captured frame's surface is a texture.
+                let screen: ID3D11Texture2D = unsafe { frame.Surface()?.cast::<IDirect3DDxgiInterfaceAccess>()?.GetInterface()? };
+                changed = layer.take(&screen, &cut, piece.in_window, !have)?;
+                have = true;
+                ink_due |= changed;
+                let _ = frame.Close();
             }
-            if !arrived {
-                continue;
+            if have {
+                let scene = shared.scene(layer.size).unwrap_or(drawn);
+                if scene != Scene::default() && (changed || scene != drawn) {
+                    layer.draw(&scene)?;
+                    drawn = scene;
+                    if !shown {
+                        shown = true;
+                        layer.show(true)?;
+                        crate::timing::mark("live.first", started.elapsed().as_micros() as u64);
+                        let _ = app.emit_to(crate::window::LABEL, "bar:layer", ());
+                    }
+                }
             }
-            let Some(piece) = piece_on(area, now) else { continue };
-            let Some(frame) = newest(&open.pool) else { continue };
-            let content = frame.ContentSize()?;
-            if (content.Width, content.Height) != (size.Width, size.Height) {
-                return Ok(End::Moved);
-            }
-            let step = crate::timing::span("live.frame");
-            let brightness = take_over(&context, &staging, &frame, piece, width, &mut shared)?;
-            drop(step);
-            let _ = frame.Close();
-            // The rest of the screen changed, not what is behind the bar.
-            let Some(brightness) = brightness else { continue };
-            seq += 1;
-            if seq == 1 {
-                crate::timing::mark("live.first", started.elapsed().as_micros() as u64);
-            }
-            shared.write(BRIGHTNESS + seq as usize % SLOTS, u32::from(brightness));
-            shared.write(SEQ, seq);
-            if shared.read(AWAKE) == 0 {
-                let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
+            if ink_due && told_at.elapsed() >= INK_POLL {
+                ink_due = false;
+                told_at = Instant::now();
+                let brightness = layer.brightness()?;
+                if told != Some(brightness) {
+                    told = Some(brightness);
+                    let _ = app.emit_to(crate::window::LABEL, "bar:brightness", brightness);
+                }
             }
         }
     }
@@ -496,14 +528,12 @@ mod session {
     }
 
     /// Asks the main thread for shared memory and hands it to the page.
-    fn share(app: &AppHandle, id: u64, width: u32, height: u32) -> Option<Shared> {
-        let pixels = width as usize * height as usize * 4;
+    fn share(app: &AppHandle, id: u64) -> Option<Shared> {
         let (tell, answer) = mpsc::channel();
-        let about = format!(r#"{{"glass":{{"width":{width},"height":{height}}}}}"#);
         let window = app.get_webview_window(crate::window::LABEL)?;
         window
             .with_webview(move |webview| {
-                let at = if current(id) { buffers::open(&webview, id, HEADER + SLOTS * pixels, &about) } else { None };
+                let at = if current(id) { buffers::open(&webview, id, SIZE, r#"{"glass":true}"#) } else { None };
                 // Nobody waits for it any more.
                 if tell.send(at).is_err() {
                     buffers::close(id);
@@ -511,25 +541,7 @@ mod session {
             })
             .ok()?;
         let at = answer.recv_timeout(Duration::from_secs(2)).ok()??;
-        Some(Shared { app: app.clone(), id, at: at as *mut u8, pixels })
-    }
-
-    fn staging(device: &ID3D11Device, width: u32, height: u32) -> windows::core::Result<ID3D11Texture2D> {
-        let about = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-            Usage: D3D11_USAGE_STAGING,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            ..Default::default()
-        };
-        let mut made = None;
-        // SAFETY: a valid description; the texture is written to the local.
-        unsafe { device.CreateTexture2D(&about, None, Some(&mut made))? };
-        made.ok_or_else(|| E_FAIL.into())
+        Some(Shared { app: app.clone(), id, at: at as *mut u8 })
     }
 
     /// The latest frame; older ones are let go.
@@ -541,37 +553,6 @@ mod session {
         }
         Some(frame)
     }
-
-    /// Copies `piece` out of `frame` into the shared memory. Its
-    /// brightness, or `None` when nothing in it has changed.
-    fn take_over(
-        context: &ID3D11DeviceContext, staging: &ID3D11Texture2D, frame: &Direct3D11CaptureFrame,
-        piece: Piece, width: u32, shared: &mut Shared,
-    ) -> windows::core::Result<Option<u8>> {
-        let ((x, y), (w, h)) = (piece.on_monitor, piece.size);
-        let cut = D3D11_BOX { left: x, top: y, front: 0, right: x + w, bottom: y + h, back: 1 };
-        // SAFETY: the piece lies inside the frame (`piece_on`, unchanged size)
-        // and is no larger than `staging`; the mapping holds `RowPitch` bytes for
-        // each row but the last, which holds at least the piece's.
-        unsafe {
-            let surface: IDirect3DDxgiInterfaceAccess = frame.Surface()?.cast()?;
-            let screen: ID3D11Texture2D = surface.GetInterface()?;
-            context.CopySubresourceRegion(staging, 0, 0, 0, 0, &screen, 0, Some(&cut));
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-            let pitch = mapped.RowPitch as usize;
-            let from = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + w as usize * 4);
-            let changed = !piece.is_in(shared.newest(), width, from, pitch);
-            if changed {
-                piece.copy(shared.next(), width, from, pitch);
-            }
-            context.Unmap(staging, 0);
-            // Only of the rows that are on the monitor; the others stay black.
-            let line = width as usize * 4;
-            let rows = piece.in_window.1 as usize * line..(piece.in_window.1 + h) as usize * line;
-            Ok(changed.then(|| crate::backdrop::mean_brightness(&shared.next()[rows])))
-        }
-    }
 }
 
 #[cfg(test)]
@@ -579,23 +560,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_piece_is_copied_to_its_place_without_the_padding() {
-        // Two rows of 4 bytes, 6 apart in the source; the last one is not padded.
-        let from = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8];
-        let mut to = [0; 8];
-        let all = Piece { on_monitor: (0, 0), in_window: (0, 0), size: (1, 2) };
-        assert!(!all.is_in(&to, 1, &from, 6));
-        all.copy(&mut to, 1, &from, 6);
-        assert_eq!(to, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert!(all.is_in(&to, 1, &from, 6), "the same picture again is no news");
-        to[7] = 0;
-        assert!(!all.is_in(&to, 1, &from, 6));
-        // One pixel of a window of 2 x 2, at its lower right.
-        let mut to = [0; 16];
-        let corner = Piece { on_monitor: (0, 0), in_window: (1, 1), size: (1, 1) };
-        corner.copy(&mut to, 2, &from, 6);
-        assert!(corner.is_in(&to, 2, &from, 6));
-        assert_eq!(to, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
+    fn the_pages_numbers_become_a_scene() {
+        let n = std::array::from_fn(|i| if i == 0 { 1.25 } else { i as f32 });
+        let s = scene(n, (850, 575));
+        assert_eq!((s.window, s.ratio, s.dark_ink, s.place), ([680.0, 460.0], 1.25, 1.0, [2.0, 3.0, 4.0, 5.0]));
+        assert_eq!((s.panel, s.row, s.row_radius, s.origin), ([6.0, 7.0, 8.0, 0.0], [9.0, 10.0, 11.0, 12.0], 13.0, [14.0, 15.0]));
     }
 
     #[test]

@@ -1,4 +1,7 @@
 import { describe, it, expect } from "vitest";
+import hlsl from "../src-tauri/src/glass.hlsl?raw";
+import layer from "../src-tauri/src/glass_layer.rs?raw";
+import * as glass from "./glass";
 import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, held, inkIsDark, inkStaysDark, lensFit, lensShift, refraction } from "./glass";
 
 describe("glass", () => {
@@ -52,6 +55,17 @@ describe("glass", () => {
     expect(lensFit(656, 430, LENS_EDGE)).toBe(1);
     expect(lensFit(656, 64, LENS_EDGE)).toBeCloseTo((64 * 0.22) / LENS_EDGE, 5);
     expect(lensFit(0, 0, LENS_EDGE)).toBe(0);
+  });
+
+  it("is the same glass in the live layer's shader", () => {
+    const names = ["BLUR", "RIM_BLUR", "CLEAR", "VEIL", "LIGHT", "LENS_EDGE", "LENS_SHIFT", "ROW_EDGE", "ROW_SHIFT", "GLASS_INDEX", "SATURATION"] as const;
+    for (const name of names) expect([name, Number(new RegExp(`float ${name} = ([0-9.]+);`).exec(hlsl)?.[1])]).toEqual([name, glass[name]]);
+    const list = (name: string) => new RegExp(`${name} = float\\d\\((.*)\\);`).exec(hlsl)?.[1].split(",").map(Number);
+    expect(list("LENS_SPREAD")).toEqual(glass.LENS_SPREAD);
+    expect(list("ROW_SPREAD")).toEqual(glass.ROW_SPREAD);
+    expect(list("HOLD_DOWN")).toEqual([glass.HOLD_DOWN.from, glass.HOLD_DOWN.room]);
+    expect(list("HOLD_UP")).toEqual([glass.HOLD_UP.from, glass.HOLD_UP.room]);
+    for (const name of ["BLUR", "RIM_BLUR"] as const) expect(layer).toContain(`const ${name}: f32 = ${glass[name]};`);
   });
 
   it("places a row in the panel's own pixels while both are scaled", () => {

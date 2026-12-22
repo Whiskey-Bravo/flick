@@ -136,7 +136,7 @@ export function inkStaysDark(mean: number, dark: boolean): boolean {
   return dark ? mean > 130 : mean > 170;
 }
 
-// The memory the back end shares with the page (live.rs): a header of numbers
-// (the newest frame, the last one taken over, whether the page looks for them
-// by itself, a brightness per slot), then the slots. Frame n is in slot n % 3.
-export const LIVE = { header: 32, seq: 0, seen: 1, awake: 2, brightness: 3, slots: 3 };
+// The memory the page tells the live layer through where everything is
+// (live.rs): two whole numbers (a version, odd while it is being written, and
+// whether something moves), then from the fifth word on the scene.
+export const LAYER = { version: 0, moving: 1, numbers: 4, count: 16 };

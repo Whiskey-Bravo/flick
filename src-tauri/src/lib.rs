@@ -1,6 +1,7 @@
 mod after_hide;
 mod answers;
 mod backdrop;
+mod glass_layer;
 mod live;
 mod bookmarks;
 mod clipboard;
@@ -1151,6 +1152,7 @@ pub fn run() {
             commands::unfold,
             commands::activate,
             commands::hide,
+            live::glass_moves,
             commands::toggle_pin,
             commands::past_searches,
             timing::timing_enabled,
