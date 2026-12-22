@@ -127,7 +127,7 @@ export function inkStaysDark(mean: number, dark: boolean): boolean {
   return dark ? mean > 130 : mean > 170;
 }
 
-// The memory the back end shares with the page (live.rs): four numbers (the
-// frame in it, its brightness, the last frame taken over, one spare), then
-// the pixels.
-export const LIVE = { header: 16, seq: 0, brightness: 1, seen: 2 };
+// The memory the back end shares with the page (live.rs): a header of numbers
+// (the newest frame, the last one taken over, whether the page looks for them
+// by itself, a brightness per slot), then the slots. Frame n is in slot n % 3.
+export const LIVE = { header: 32, seq: 0, seen: 1, awake: 2, brightness: 3, slots: 3 };

@@ -987,22 +987,50 @@ const endLive = () => {
   webview?.releaseBuffer(live.memory);
   live = null;
 };
-const takeFrame = () => {
-  if (!live || !pane?.works || !glassOn()) return;
+const canTake = (): boolean => live !== null && pane !== null && pane.works && glassOn();
+// Draws the newest frame; false when there is none that is new.
+const takeFrame = (): boolean => {
+  if (!live || !pane || !canTake()) return false;
   const seq = live.head[LIVE.seq];
-  if (seq === live.head[LIVE.seen]) return;
+  if (seq === live.head[LIVE.seen]) return false;
   const { memory, width, height } = live;
-  const bytes = new Uint8Array(memory, LIVE.header, width * height * 4);
-  const brightness = live.head[LIVE.brightness];
+  const slot = seq % LIVE.slots;
+  const size = width * height * 4;
+  const bytes = new Uint8Array(memory, LIVE.header + slot * size, size);
+  const brightness = live.head[LIVE.brightness + slot];
   pane.show({ width, height, bytes, format: "bgra", bottomFirst: false });
   if (!live.drawn) {
     live.drawn = true;
     glassDrawn = "";
     followGlass();
   }
-  // The back end may write the next one.
   live.head[LIVE.seen] = seq;
   followInk(brightness);
+  return true;
+};
+// While something moves behind the bar the newest frame is taken right before
+// the page draws, which no message from the back end could be in time for.
+// After a while without one the page sleeps until it is told of the next.
+let liveFrame = 0;
+let liveStill = 0;
+const liveStep = () => {
+  liveFrame = 0;
+  if (!live) return;
+  liveStill = takeFrame() ? 0 : liveStill + 1;
+  if (liveStill < 20) {
+    liveFrame = requestAnimationFrame(liveStep);
+    return;
+  }
+  live.head[LIVE.awake] = 0;
+  // One that came at the last moment.
+  if (canTake() && live.head[LIVE.seq] !== live.head[LIVE.seen]) wakeLive();
+};
+const wakeLive = () => {
+  if (!live) return;
+  live.head[LIVE.awake] = 1;
+  liveStill = 0;
+  takeFrame();
+  if (!liveFrame) liveFrame = requestAnimationFrame(liveStep);
 };
 webview?.addEventListener("sharedbufferreceived", (e) => {
   const glass = e.additionalData?.glass;
@@ -1011,9 +1039,9 @@ webview?.addEventListener("sharedbufferreceived", (e) => {
   const memory = e.getBuffer();
   live = { memory, head: new Uint32Array(memory, 0, LIVE.header / 4), ...glass, drawn: false };
   // The first frame may be in it already.
-  takeFrame();
+  wakeLive();
 });
-listen("bar:frame", takeFrame).catch(listenFailed);
+listen("bar:frame", wakeLive).catch(listenFailed);
 const setBackdrop = async (id: number) => {
   endLive();
   backdropId = id;

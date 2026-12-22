@@ -10,10 +10,12 @@
 //! Like the still picture, only the bar's own rectangle is copied out, only
 //! while the bar is open, and never to disk or anywhere else.
 //!
-//! The shared memory is a header of four u32 (`SEQ` the number of the frame in
-//! it, `BRIGHTNESS`, `SEEN` the last frame the page took over, one spare), then
-//! top-down BGRA rows. A new frame is written only after the page has taken
-//! the one before, so it never reads half of one.
+//! The shared memory is a header of u32 (`SEQ` the number of the newest frame,
+//! `SEEN` the last one the page took over, `AWAKE` 1 while the page looks for
+//! frames by itself, `BRIGHTNESS` one per slot), then `SLOTS` pictures of
+//! top-down BGRA rows. Frame n is in slot n % `SLOTS`, so neither side ever
+//! waits for the other: the page takes the newest, in far less time than it
+//! takes to write the two that come before its slot's turn again.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
@@ -23,15 +25,16 @@ use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use windows::Win32::Foundation::{HWND, RECT};
 
-const HEADER: usize = 16;
+const HEADER: usize = 32;
 const SEQ: usize = 0;
-const BRIGHTNESS: usize = 1;
-const SEEN: usize = 2;
+const SEEN: usize = 1;
+const AWAKE: usize = 2;
+const BRIGHTNESS: usize = 3;
+const SLOTS: usize = 3;
 
-/// At most this often (60 a second), in the 100 ns units Windows counts in.
-const INTERVAL: i64 = 166_667;
-/// How often the page is looked at while it still has a frame to take.
-const SEEN_POLL: Duration = Duration::from_millis(3);
+/// The least time between frames, in the 100 ns units Windows counts in:
+/// every frame of a 60 Hz screen, every second one at 144 Hz.
+const INTERVAL: i64 = 100_000;
 /// How often the bar's place is looked at while nothing changes behind it.
 const IDLE_POLL: Duration = Duration::from_millis(250);
 /// A page that has not taken a frame for this long can't draw it: nothing more is captured.
@@ -116,22 +119,29 @@ fn piece_on(monitor: RECT, bar: RECT) -> Option<Piece> {
     })
 }
 
-/// Copies `piece` from `from`, whose rows are `pitch` bytes apart, to its
-/// place in the window's pixels `to`, `width` pixels wide. False when they
-/// were the same already.
-fn copy_changed(to: &mut [u8], width: u32, from: &[u8], pitch: usize, piece: Piece) -> bool {
-    let row = piece.size.0 as usize * 4;
-    let start = piece.in_window.0 as usize * 4;
-    let lines = to.chunks_exact_mut(width as usize * 4).skip(piece.in_window.1 as usize);
-    let mut changed = false;
-    for (line, new) in lines.zip(from.chunks(pitch)).take(piece.size.1 as usize) {
-        let (line, new) = (&mut line[start..start + row], &new[..row]);
-        if line != new {
-            line.copy_from_slice(new);
-            changed = true;
+impl Piece {
+    /// The bytes of the piece within a row of the window.
+    fn columns(&self) -> std::ops::Range<usize> {
+        let start = self.in_window.0 as usize * 4;
+        start..start + self.size.0 as usize * 4
+    }
+
+    /// Whether the window's pixels `old`, `width` pixels wide, show at the
+    /// piece's place what is in `new`, whose rows are `pitch` bytes apart.
+    fn is_in(&self, old: &[u8], width: u32, new: &[u8], pitch: usize) -> bool {
+        let at = self.columns();
+        let lines = old.chunks_exact(width as usize * 4).skip(self.in_window.1 as usize);
+        lines.zip(new.chunks(pitch)).take(self.size.1 as usize).all(|(old, new)| old[at.clone()] == new[..at.len()])
+    }
+
+    /// Copies `new` to the piece's place in `to`; see `is_in`.
+    fn copy(&self, to: &mut [u8], width: u32, new: &[u8], pitch: usize) {
+        let at = self.columns();
+        let lines = to.chunks_exact_mut(width as usize * 4).skip(self.in_window.1 as usize);
+        for (to, new) in lines.zip(new.chunks(pitch)).take(self.size.1 as usize) {
+            to[at.clone()].copy_from_slice(&new[..at.len()]);
         }
     }
-    changed
 }
 
 /// The memory shared with the page. It belongs to the WebView and is let go
@@ -140,12 +150,13 @@ struct Shared {
     app: AppHandle,
     id: u64,
     at: *mut u8,
+    /// Bytes of one picture.
     pixels: usize,
 }
 
 impl Shared {
     fn word(&self, index: usize) -> *mut u32 {
-        // SAFETY: the header's four words are inside the memory, which is page aligned.
+        // SAFETY: the header's words are inside the memory, which is page aligned.
         unsafe { self.at.cast::<u32>().add(index) }
     }
 
@@ -164,10 +175,21 @@ impl Shared {
         self.read(SEEN) == self.read(SEQ)
     }
 
-    fn pixels(&mut self) -> &mut [u8] {
-        // SAFETY: `pixels` bytes follow the header; the page only reads them,
-        // and only between a new `SEQ` and its answer in `SEEN`.
-        unsafe { std::slice::from_raw_parts_mut(self.at.add(HEADER), self.pixels) }
+    fn slot(&self, frame: u32) -> *mut u8 {
+        // SAFETY: `SLOTS` pictures follow the header.
+        unsafe { self.at.add(HEADER + frame as usize % SLOTS * self.pixels) }
+    }
+
+    /// The pixels of the newest frame.
+    fn newest(&self) -> &[u8] {
+        // SAFETY: see `slot`; nobody writes to this one, the page only reads.
+        unsafe { std::slice::from_raw_parts(self.slot(self.read(SEQ)), self.pixels) }
+    }
+
+    /// Where the next frame goes.
+    fn next(&mut self) -> &mut [u8] {
+        // SAFETY: see `slot`; not the newest one's, which is all the page reads.
+        unsafe { std::slice::from_raw_parts_mut(self.slot(self.read(SEQ).wrapping_add(1)), self.pixels) }
     }
 }
 
@@ -351,13 +373,13 @@ mod session {
         }
         open.session.StartCapture()?;
 
-        let (mut waiting, mut seq, mut handed) = (false, 0u32, Instant::now());
+        let (mut seq, mut seen_at) = (0u32, Instant::now());
         loop {
-            match events.recv_timeout(if waiting { SEEN_POLL } else { IDLE_POLL }) {
-                Ok(Event::Frame) => waiting = true,
+            let arrived = match events.recv_timeout(IDLE_POLL) {
+                Ok(Event::Frame) => true,
                 Ok(Event::Stop) | Err(RecvTimeoutError::Disconnected) => return Ok(End::Stopped),
-                Err(RecvTimeoutError::Timeout) => {}
-            }
+                Err(RecvTimeoutError::Timeout) => false,
+            };
             if !current(id) {
                 return Ok(End::Stopped);
             }
@@ -365,16 +387,17 @@ mod session {
             if ((now.right - now.left) as u32, (now.bottom - now.top) as u32) != (width, height) || monitor_of(hwnd) != Some((monitor, area)) {
                 return Ok(End::Moved);
             }
-            if !shared.taken() {
-                if handed.elapsed() > GIVE_UP {
-                    return Ok(End::Stopped);
-                }
+            if shared.taken() {
+                seen_at = Instant::now();
+            } else if seen_at.elapsed() > GIVE_UP {
+                return Ok(End::Stopped);
+            } else if !arrived {
+                // It went to sleep just as the last frame came.
+                let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
+            }
+            if !arrived {
                 continue;
             }
-            if !waiting {
-                continue;
-            }
-            waiting = false;
             let Some(piece) = piece_on(area, now) else { continue };
             let Some(frame) = newest(&open.pool) else { continue };
             let content = frame.ContentSize()?;
@@ -391,10 +414,11 @@ mod session {
             if seq == 1 {
                 crate::timing::mark("live.first", started.elapsed().as_micros() as u64);
             }
-            shared.write(BRIGHTNESS, u32::from(brightness));
+            shared.write(BRIGHTNESS + seq as usize % SLOTS, u32::from(brightness));
             shared.write(SEQ, seq);
-            handed = Instant::now();
-            let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
+            if shared.read(AWAKE) == 0 {
+                let _ = app.emit_to(crate::window::LABEL, "bar:frame", ());
+            }
         }
     }
 
@@ -479,7 +503,7 @@ mod session {
         let window = app.get_webview_window(crate::window::LABEL)?;
         window
             .with_webview(move |webview| {
-                let at = if current(id) { buffers::open(&webview, id, HEADER + pixels, &about) } else { None };
+                let at = if current(id) { buffers::open(&webview, id, HEADER + SLOTS * pixels, &about) } else { None };
                 // Nobody waits for it any more.
                 if tell.send(at).is_err() {
                     buffers::close(id);
@@ -537,12 +561,15 @@ mod session {
             context.Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
             let pitch = mapped.RowPitch as usize;
             let from = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * (h as usize - 1) + w as usize * 4);
-            let changed = copy_changed(shared.pixels(), width, from, pitch, piece);
+            let changed = !piece.is_in(shared.newest(), width, from, pitch);
+            if changed {
+                piece.copy(shared.next(), width, from, pitch);
+            }
             context.Unmap(staging, 0);
             // Only of the rows that are on the monitor; the others stay black.
             let line = width as usize * 4;
             let rows = piece.in_window.1 as usize * line..(piece.in_window.1 + h) as usize * line;
-            Ok(changed.then(|| crate::backdrop::mean_brightness(&shared.pixels()[rows])))
+            Ok(changed.then(|| crate::backdrop::mean_brightness(&shared.next()[rows])))
         }
     }
 }
@@ -552,20 +579,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_changed_rows_are_copied_and_the_padding_never() {
+    fn a_piece_is_copied_to_its_place_without_the_padding() {
         // Two rows of 4 bytes, 6 apart in the source; the last one is not padded.
         let from = [1, 2, 3, 4, 99, 99, 5, 6, 7, 8];
         let mut to = [0; 8];
         let all = Piece { on_monitor: (0, 0), in_window: (0, 0), size: (1, 2) };
-        assert!(copy_changed(&mut to, 1, &from, 6, all));
+        assert!(!all.is_in(&to, 1, &from, 6));
+        all.copy(&mut to, 1, &from, 6);
         assert_eq!(to, [1, 2, 3, 4, 5, 6, 7, 8]);
-        assert!(!copy_changed(&mut to, 1, &from, 6, all), "the same picture again is no news");
+        assert!(all.is_in(&to, 1, &from, 6), "the same picture again is no news");
         to[7] = 0;
-        assert!(copy_changed(&mut to, 1, &from, 6, all));
-        assert_eq!(to[7], 8);
+        assert!(!all.is_in(&to, 1, &from, 6));
         // One pixel of a window of 2 x 2, at its lower right.
         let mut to = [0; 16];
-        assert!(copy_changed(&mut to, 2, &from, 6, Piece { on_monitor: (0, 0), in_window: (1, 1), size: (1, 1) }));
+        let corner = Piece { on_monitor: (0, 0), in_window: (1, 1), size: (1, 1) };
+        corner.copy(&mut to, 2, &from, 6);
+        assert!(corner.is_in(&to, 2, &from, 6));
         assert_eq!(to, [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]);
     }
 
