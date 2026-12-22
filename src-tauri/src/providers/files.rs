@@ -4,7 +4,7 @@
 //! lost track of something) and swapped in whole.
 
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,7 +20,7 @@ use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 #[cfg(test)]
 use super::files_scan::skip_by_attributes;
-use super::files_scan::{char_bit, is_junk_dir, scan_index, Index, Memory, Sizes, Slot};
+use super::files_scan::{char_bit, is_junk_dir, scan_index, Index, Limits, Memory, Sizes, Slot, Updated};
 use crate::clipboard::Clipboard;
 use crate::fuzzy;
 use crate::launch::Launcher;
@@ -40,17 +40,20 @@ const MIN_QUERY_CHARS: usize = 2;
 const CANCEL_CHECK_SLOTS: usize = 4096;
 /// One directory listing adds at most this many entries.
 pub const MAX_PER_FOLDER: usize = 20_000;
-/// A watcher-triggered rescan starts this long after the last relevant change...
+/// Changes are applied this long after the last relevant one...
 const QUIET: Duration = Duration::from_secs(2);
 /// ...but no later than this long after the first change of a burst.
 const MAX_WAIT: Duration = Duration::from_secs(10);
-/// Watcher-triggered rescans start at least this long apart...
+/// More changed paths than this in one burst are settled by a full scan.
+const MAX_PATCHED: usize = 2000;
+/// Watcher-triggered full scans start at least this long apart...
 const MIN_RESCAN_GAP: Duration = Duration::from_secs(30);
 /// ...and at least this many times the duration of the last full scan.
 const RESCAN_GAP_FACTOR: u32 = 3;
 /// A clean, watched index is still rescanned by the periodic tick once the
-/// last completed full scan is this old (a watcher that died silently).
-const MAX_CLEAN_AGE: Duration = Duration::from_secs(2 * 60 * 60);
+/// last completed full scan is this old: a watcher that died silently, or
+/// whose buffer overflowed (Windows then drops the changes without a word).
+const MAX_CLEAN_AGE: Duration = Duration::from_secs(60 * 60);
 const NOT_FOUND: &str = "file not found";
 
 /// One indexed file or folder in list form, for tests (the provider keeps the
@@ -241,20 +244,49 @@ fn change_is_relevant(paths: &[PathBuf], roots: &[PathBuf]) -> bool {
     paths.is_empty() || paths.iter().any(|p| !path_is_skipped(p, roots))
 }
 
-/// Whether a watcher event can change the index. The index holds only names
-/// and folder-ness, so only creations, removals and renames count, plus
-/// `Other` and events whose backend lost track (`need_rescan`). Content
-/// writes (`Modify(Any)` on Windows), metadata and access do not trigger a
-/// rescan: a file written continuously must not rescan the roots over and over.
-/// They still mark the index dirty (except plain content writes and reads, see
-/// [`ignored_event_may_matter`]), so hidden or system attribute changes are
-/// left to the periodic refresh.
-fn event_triggers_rescan(kind: &EventKind, need_rescan: bool) -> bool {
-    need_rescan
-        || matches!(
-            kind,
-            EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) | EventKind::Other
-        )
+/// What a watcher event asks of the index.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Asks {
+    /// Nothing: plain content writes and reads.
+    Nothing,
+    /// A look at the path: it was written or its attributes changed (Windows
+    /// reports both as `Modify(Any)`), so it may have become hidden or visible.
+    Look,
+    /// The name came, went or changed: a folder's content is read again.
+    Named,
+    /// The backend lost track, or said something unknown: a full scan.
+    Rescan,
+}
+
+fn event_asks(kind: &EventKind, need_rescan: bool) -> Asks {
+    match kind {
+        _ if need_rescan => Asks::Rescan,
+        EventKind::Create(_) | EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_)) => Asks::Named,
+        EventKind::Other => Asks::Rescan,
+        EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_)) => Asks::Nothing,
+        EventKind::Any | EventKind::Modify(_) => Asks::Look,
+    }
+}
+
+/// Changes on their way from the watcher's callback to the index.
+#[derive(Debug, Default, PartialEq)]
+struct Changes {
+    /// Each path, and whether its name changed (see [`Asks::Named`]).
+    paths: HashMap<PathBuf, bool>,
+    /// Too much, or something unknown: only a full scan settles it.
+    rescan: bool,
+}
+
+impl Changes {
+    fn add(&mut self, more: Changes) {
+        for (path, named) in more.paths {
+            *self.paths.entry(path).or_default() |= named;
+        }
+        self.rescan |= more.rescan || self.paths.len() > MAX_PATCHED;
+        if self.rescan {
+            self.paths.clear();
+        }
+    }
 }
 
 /// Whether the periodic refresh must rescan: when changes are known to be
@@ -263,8 +295,7 @@ fn event_triggers_rescan(kind: &EventKind, need_rescan: bool) -> bool {
 /// [`MAX_CLEAN_AGE`] (`age`; `None`: no scan yet). The age cap bounds the
 /// damage of a watcher that stopped without telling: on Windows the `notify`
 /// backend never reports a buffer overflow or a vanished root to its handler,
-/// it just stops watching. On a PC in use, ordinary file saves mark the index
-/// dirty, so the saving is mostly while the PC is idle.
+/// it just stops watching.
 fn periodic_due(dirty: bool, watching: bool, age: Option<Duration>) -> bool {
     dirty || !watching || age.is_some_and(|a| a >= MAX_CLEAN_AGE)
 }
@@ -340,13 +371,6 @@ fn path_exists(p: &Path) -> bool {
     p.exists()
 }
 
-/// Whether an event the rescan logic ignores could still be a change to the
-/// index (a hidden or system attribute flipped, a kind the backend could not
-/// name). Only plain content writes and reads cannot.
-fn ignored_event_may_matter(kind: &EventKind) -> bool {
-    !matches!(kind, EventKind::Access(_) | EventKind::Modify(ModifyKind::Data(_)))
-}
-
 /// Whether the event removes or renames one of `roots`, or a folder above it.
 fn event_ends_a_root(kind: &EventKind, paths: &[PathBuf], roots: &[PathBuf]) -> bool {
     if !matches!(kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))) {
@@ -362,14 +386,13 @@ fn event_ends_a_root(kind: &EventKind, paths: &[PathBuf], roots: &[PathBuf]) -> 
     })
 }
 
-/// What the watcher callback does with one result. Marks `state` when the
-/// index may have gone stale, and returns the paths of an event that should
-/// trigger a rescan. No disk access.
+/// What the watcher callback does with one result: the changes to apply, if
+/// any. Marks `state` only when applying them may not be enough. No disk access.
 fn on_watch_result(
     state: &WatchState,
     roots: &Mutex<Vec<PathBuf>>,
     res: notify::Result<notify::Event>,
-) -> Option<Vec<PathBuf>> {
+) -> Option<Changes> {
     // An error means events were missed. On Windows the backend never reports
     // runtime errors (a buffer overflow, a vanished root): the watcher can stop
     // without telling, and the age cap of the periodic tick bounds the damage.
@@ -381,8 +404,8 @@ fn on_watch_result(
     if event.need_rescan() {
         state.dirty.store(true, Ordering::SeqCst);
     }
-    let triggers = event_triggers_rescan(&event.kind, event.need_rescan());
-    if !triggers && !ignored_event_may_matter(&event.kind) {
+    let asks = event_asks(&event.kind, event.need_rescan());
+    if asks == Asks::Nothing {
         return None;
     }
     let roots = roots.lock().unwrap_or_else(|e| e.into_inner());
@@ -396,11 +419,33 @@ fn on_watch_result(
     if !change_is_relevant(&event.paths, &roots) {
         return None;
     }
-    drop(roots);
-    // Marked until a scan starts; an event the rescan logic ignores still
-    // stays marked, for the periodic refresh.
-    state.dirty.store(true, Ordering::SeqCst);
-    triggers.then_some(event.paths)
+    if asks == Asks::Rescan || event.paths.is_empty() {
+        state.dirty.store(true, Ordering::SeqCst);
+        return Some(Changes { rescan: true, ..Changes::default() });
+    }
+    let kept = event.paths.into_iter().filter(|p| !path_is_skipped(p, &roots)).map(|p| (p, asks == Asks::Named));
+    Some(Changes { paths: kept.collect(), rescan: false })
+}
+
+/// While it lives, this thread's work gives way to everything else on the PC
+/// (processor, disk and memory alike).
+struct InBackground;
+
+impl InBackground {
+    fn begin() -> Self {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_BEGIN};
+        // SAFETY: only this thread's own priority. A refusal leaves it as it was.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) };
+        Self
+    }
+}
+
+impl Drop for InBackground {
+    fn drop(&mut self) {
+        use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_MODE_BACKGROUND_END};
+        // SAFETY: as above.
+        let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END) };
+    }
 }
 
 /// When a watcher-triggered rescan wanted at `ready` may start, given when the
@@ -625,20 +670,21 @@ impl FilesProvider {
     /// number of requests during a scan collapse into one follow-up, and
     /// scans never overlap.
     pub fn refresh(&self) {
-        let home = self.home.clone();
-        self.refresh_using(|roots, hint| scan_index(roots, home.as_deref(), MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, hint));
+        self.refresh_using(|roots, hint| self.scan_disk(roots, hint));
+    }
+
+    /// The first scan at full speed (there is nothing to search yet), later
+    /// ones in the background: the index they replace keeps answering.
+    fn scan_disk(&self, roots: &[PathBuf], hint: Sizes) -> Index {
+        let _quiet = self.scanned.load(Ordering::SeqCst).then(InBackground::begin);
+        scan_index(roots, self.home.as_deref(), MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, hint)
     }
 
     /// The periodic refresh: a scan only when [`periodic_due`] says so (the
     /// watcher lost track of something, there is none, or the last scan is
     /// older than [`MAX_CLEAN_AGE`]).
     pub fn refresh_if_due(&self) {
-        let home = self.home.clone();
-        self.refresh_if_due_using(
-            |roots, hint| scan_index(roots, home.as_deref(), MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, hint),
-            path_exists,
-            Instant::now(),
-        );
+        self.refresh_if_due_using(|roots, hint| self.scan_disk(roots, hint), path_exists, Instant::now());
     }
 
     /// How long ago the last completed full scan finished, at `now` (`None`:
@@ -694,8 +740,13 @@ impl FilesProvider {
             st.running = true;
         }
         let _clear = ClearOnPanic(self);
+        self.scan_and_swap(&mut scan);
+        self.finish_refresh(scan);
+    }
+
+    /// Ends a turn at the index: one more scan for as long as any was asked for meanwhile.
+    fn finish_refresh(&self, mut scan: impl FnMut(&[PathBuf], Sizes) -> Index) {
         loop {
-            self.scan_and_swap(&mut scan);
             let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
             if !st.again {
                 st.running = false;
@@ -703,7 +754,56 @@ impl FilesProvider {
                 return;
             }
             st.again = false;
+            drop(st);
+            self.scan_and_swap(&mut scan);
         }
+    }
+
+    /// Brings the index up to date with `changes` by looking at those paths
+    /// alone. False when that is not enough: the caller then has everything
+    /// scanned. Takes turns with the scans: one that runs is waited for, as it
+    /// may have passed the changed folders already.
+    fn apply(&self, changes: &HashMap<PathBuf, bool>) -> bool {
+        {
+            let mut st = self.refresh_state.lock().unwrap_or_else(|e| e.into_inner());
+            while st.running {
+                st = self.idle.wait(st).unwrap_or_else(|e| e.into_inner());
+            }
+            // Before the first scan there is nothing to bring up to date.
+            if !self.scanned.load(Ordering::SeqCst) {
+                return false;
+            }
+            st.running = true;
+        }
+        let _clear = ClearOnPanic(self);
+        let _span = timing::span("index.apply");
+        let limits = Limits { max_entries: MAX_ENTRIES, max_depth: MAX_DEPTH, max_per_folder: MAX_PER_FOLDER };
+        let settled = loop {
+            let epoch = self.epoch.load(Ordering::SeqCst);
+            let generation = self.generation.load(Ordering::SeqCst);
+            let updated = self.index.read().unwrap_or_else(|e| e.into_inner()).updated(changes, &self.roots(), self.home.as_deref(), &limits);
+            let fresh = match updated {
+                Updated::Same => break true,
+                Updated::Rescan => break false,
+                Updated::New(index) => index,
+            };
+            let mut index = self.index.write().unwrap_or_else(|e| e.into_inner());
+            // Other roots meanwhile: their scan is on its way.
+            if self.generation.load(Ordering::SeqCst) != generation {
+                break false;
+            }
+            // A rename from the bar was patched in meanwhile: once more, on top of it.
+            if self.epoch.load(Ordering::SeqCst) == epoch {
+                let old = std::mem::replace(&mut *index, fresh);
+                self.epoch.fetch_add(1, Ordering::SeqCst);
+                drop(index);
+                drop(old); // freed outside the lock
+                break true;
+            }
+        };
+        self.moves.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.finish_refresh(|roots, hint| self.scan_disk(roots, hint));
+        settled
     }
 
     /// Scans until a scan finishes with the roots it started with, and swaps
@@ -756,9 +856,9 @@ impl FilesProvider {
         }
     }
 
-    /// Watch the roots recursively. Creations, removals and renames trigger
-    /// `refresh` once changes have been quiet for 2 s (at most 10 s after the
-    /// first change of a burst). If the watcher cannot be created the error
+    /// Watch the roots recursively. Changes are applied to the index path by
+    /// path once they have been quiet for 2 s (at most 10 s after the first
+    /// change of a burst), or by a full scan when there are too many. If the watcher cannot be created the error
     /// is returned and the periodic refresh rescans every time (see [`periodic_due`]).
     pub fn watch(self: &Arc<Self>) -> notify::Result<()> {
         self.watch_using(os_drive_is_fixed)
@@ -769,7 +869,7 @@ impl FilesProvider {
         // Held to the end, so a `rewatch` waits and then finds this watcher.
         let mut slot = self.watcher.lock().unwrap_or_else(|e| e.into_inner());
         let roots = self.roots();
-        let (tx, rx) = mpsc::channel::<Vec<PathBuf>>();
+        let (tx, rx) = mpsc::channel::<Changes>();
         let shared_roots = self.roots.clone();
         let state = self.watch_state.clone();
         // Not vouching for anything until every root is watched.
@@ -778,8 +878,10 @@ impl FilesProvider {
             // Events inside skipped folders (AppData, caches, dot-folders)
             // never reach the rescan logic; whatever the watcher cannot vouch
             // for marks the index dirty. No disk access.
-            if let Some(paths) = on_watch_result(&state, &shared_roots, res) {
-                let _ = tx.send(paths);
+            if let Some(changes) = on_watch_result(&state, &shared_roots, res) {
+                if tx.send(changes).is_err() {
+                    state.dirty.store(true, Ordering::SeqCst);
+                }
             }
         })
         .inspect_err(|_| self.watch_state.dirty.store(true, Ordering::SeqCst))?;
@@ -799,21 +901,28 @@ impl FilesProvider {
         let weak = Arc::downgrade(self);
         std::thread::spawn(move || {
             // Ends when the watcher (and with it `tx`) or the provider is dropped.
-            while let Ok(paths) = rx.recv() {
-                let Some(p) = weak.upgrade() else { return };
-                let roots = p.roots();
-                drop(p);
-                if !change_is_relevant(&paths, &roots) {
-                    continue;
-                }
+            while let Ok(first) = rx.recv() {
+                let mut changes = Changes::default();
+                changes.add(first);
                 let burst = wait_out_burst(
                     Instant::now(),
-                    |left| rx.recv_timeout(left).map(|paths| change_is_relevant(&paths, &roots)),
+                    |left| {
+                        rx.recv_timeout(left).map(|more| {
+                            changes.add(more);
+                            true
+                        })
+                    },
                     Instant::now,
                 );
                 if !burst {
                     return;
                 }
+                let Some(p) = weak.upgrade() else { return };
+                if !changes.rescan && p.apply(&changes.paths) {
+                    continue;
+                }
+                p.watch_state.dirty.store(true, Ordering::SeqCst);
+                drop(p);
                 // Too soon after the last scan, or one is running: wait,
                 // swallowing further events (they collapse into the one rescan
                 // at the end of the wait). Re-checked after each wait, so a scan
@@ -1863,22 +1972,77 @@ mod tests {
     }
 
     #[test]
-    fn only_name_changes_trigger_a_rescan() {
+    fn events_ask_for_no_more_than_they_need() {
         use notify::event::{AccessKind, CreateKind, DataChange, MetadataKind, ModifyKind, RemoveKind, RenameMode};
-        assert!(event_triggers_rescan(&EventKind::Create(CreateKind::Any), false));
-        assert!(event_triggers_rescan(&EventKind::Create(CreateKind::Folder), false));
-        assert!(event_triggers_rescan(&EventKind::Remove(RemoveKind::Any), false));
-        assert!(event_triggers_rescan(&EventKind::Modify(ModifyKind::Name(RenameMode::From)), false));
-        assert!(event_triggers_rescan(&EventKind::Modify(ModifyKind::Name(RenameMode::To)), false));
-        assert!(event_triggers_rescan(&EventKind::Other, false));
-        // Content writes (Windows reports them as Modify(Any)), metadata and access do not.
-        assert!(!event_triggers_rescan(&EventKind::Modify(ModifyKind::Any), false));
-        assert!(!event_triggers_rescan(&EventKind::Modify(ModifyKind::Data(DataChange::Content)), false));
-        assert!(!event_triggers_rescan(&EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), false));
-        assert!(!event_triggers_rescan(&EventKind::Access(AccessKind::Any), false));
-        // The backend lost events: rescan whatever the kind.
-        assert!(event_triggers_rescan(&EventKind::Modify(ModifyKind::Any), true));
-        assert!(event_triggers_rescan(&EventKind::Any, true));
+        for named in [
+            EventKind::Create(CreateKind::Any),
+            EventKind::Create(CreateKind::Folder),
+            EventKind::Remove(RemoveKind::Any),
+            EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            assert_eq!(event_asks(&named, false), Asks::Named, "{named:?}");
+        }
+        // Writes and attributes alike arrive as Modify(Any) on Windows.
+        assert_eq!(event_asks(&EventKind::Modify(ModifyKind::Any), false), Asks::Look);
+        assert_eq!(event_asks(&EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)), false), Asks::Look);
+        assert_eq!(event_asks(&EventKind::Modify(ModifyKind::Data(DataChange::Content)), false), Asks::Nothing);
+        assert_eq!(event_asks(&EventKind::Access(AccessKind::Any), false), Asks::Nothing);
+        // The backend lost events, or says nothing useful: a scan whatever the kind.
+        assert_eq!(event_asks(&EventKind::Other, false), Asks::Rescan);
+        assert_eq!(event_asks(&EventKind::Modify(ModifyKind::Any), true), Asks::Rescan);
+        assert_eq!(event_asks(&EventKind::Any, true), Asks::Rescan);
+    }
+
+    #[test]
+    fn a_burst_collects_each_path_once_and_a_huge_one_becomes_a_scan() {
+        let one = |p: &str, named| Changes { paths: HashMap::from([(PathBuf::from(p), named)]), rescan: false };
+        let mut c = Changes::default();
+        c.add(one("a", true));
+        c.add(one("a", false));
+        c.add(one("b", false));
+        assert_eq!(c.paths, HashMap::from([(PathBuf::from("a"), true), (PathBuf::from("b"), false)]));
+        for i in 0..=MAX_PATCHED {
+            c.add(one(&i.to_string(), true));
+        }
+        assert!(c.rescan && c.paths.len() <= 1, "nothing piles up once a scan is due");
+    }
+
+    #[test]
+    fn a_change_is_applied_without_a_scan_and_waits_for_a_running_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let (p, _) = provider(vec![]);
+        p.set_roots(vec![root.clone()]);
+        let old = root.join("fresh report.pdf");
+        let changes = HashMap::from([(old.clone(), true)]);
+        assert!(!p.apply(&changes), "an index of other roots: only a scan helps");
+        // The scan lists the folder, then the file comes: applied on top of its result.
+        let (tx, rx) = mpsc::channel::<()>();
+        let worker = {
+            let (p, root, old) = (p.clone(), root.clone(), old.clone());
+            std::thread::spawn(move || {
+                p.refresh_using(|_, _| {
+                    let listed = scan_index(&[root.clone()], None, MAX_ENTRIES, MAX_DEPTH, MAX_PER_FOLDER, Sizes::default());
+                    touch(&old);
+                    tx.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(150));
+                    listed
+                })
+            })
+        };
+        rx.recv().unwrap();
+        assert!(p.apply(&changes));
+        worker.join().unwrap();
+        assert_eq!(p.query(&q("report"))[0].title, "fresh report.pdf");
+        // Renamed: single paths are enough, no scan runs.
+        let new = root.join("final report.pdf");
+        fs::rename(&old, &new).unwrap();
+        let scanned = p.last_scan.lock().unwrap().unwrap().0;
+        assert!(p.apply(&HashMap::from([(old, true), (new, true)])));
+        let titles: Vec<String> = p.query(&q("report")).into_iter().map(|r| r.title).collect();
+        assert_eq!(titles, ["final report.pdf"]);
+        assert_eq!(p.last_scan.lock().unwrap().unwrap().0, scanned);
     }
 
     #[test]
@@ -2028,20 +2192,20 @@ mod tests {
     }
 
     #[test]
-    fn a_clean_watched_index_is_rescanned_once_the_last_scan_is_two_hours_old() {
+    fn a_clean_watched_index_is_rescanned_once_the_last_scan_is_an_hour_old() {
         let min = |m: u64| Duration::from_secs(m * 60);
-        assert!(!periodic_due(false, true, Some(min(119))));
-        assert!(periodic_due(false, true, Some(min(120))));
-        assert!(periodic_due(false, true, Some(min(121))));
+        assert!(!periodic_due(false, true, Some(min(59))));
+        assert!(periodic_due(false, true, Some(min(60))));
+        assert!(periodic_due(false, true, Some(min(61))));
 
         let p = watched_provider();
         let mut scans = 0;
         let t0 = Instant::now();
         // A completed scan that finished at t0.
         *p.last_scan.lock().unwrap() = Some((t0, Some(Duration::ZERO)));
-        tick_at(&p, &mut scans, t0 + min(119));
+        tick_at(&p, &mut scans, t0 + min(59));
         assert_eq!(scans, 0);
-        tick_at(&p, &mut scans, t0 + min(120));
+        tick_at(&p, &mut scans, t0 + min(60));
         assert_eq!(scans, 1, "too old: scanned although clean and watched");
         // The scan reset the age: the next tick, 30 minutes later, has nothing to do.
         let after = p.last_scan.lock().unwrap().unwrap().0;
@@ -2147,24 +2311,22 @@ mod tests {
         let dirty = || p.watch_state.dirty.swap(false, Ordering::SeqCst);
         let run = |res| on_watch_result(&p.watch_state, &p.roots, res);
 
-        // A change the rescan applies: dirty until the scan starts, and sent on.
-        let sent = run(event(EventKind::Create(CreateKind::File), r"C:\Users\x\a.txt"));
-        assert_eq!(sent, Some(vec![PathBuf::from(r"C:\Users\x\a.txt")]));
-        assert!(dirty());
-        assert!(run(event(EventKind::Remove(RemoveKind::Any), r"C:\Users\x\a.txt")).is_some());
-        assert!(dirty());
-        assert!(run(event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), r"C:\Users\x\b")).is_some());
-        assert!(dirty());
+        // A change that is applied: sent on, and nothing left for the periodic refresh.
+        let one = |p: &str, named| Some(Changes { paths: HashMap::from([(PathBuf::from(p), named)]), rescan: false });
+        assert_eq!(run(event(EventKind::Create(CreateKind::File), r"C:\Users\x\a.txt")), one(r"C:\Users\x\a.txt", true));
+        assert_eq!(run(event(EventKind::Remove(RemoveKind::Any), r"C:\Users\x\a.txt")), one(r"C:\Users\x\a.txt", true));
+        assert_eq!(run(event(EventKind::Modify(ModifyKind::Name(RenameMode::To)), r"C:\Users\x\b")), one(r"C:\Users\x\b", true));
+        assert!(!dirty());
 
         // The backend lost events: dirty, whatever the kind and even in a skipped folder.
         let lost = notify::Event::new(EventKind::Any).add_path(PathBuf::from(r"C:\Users\x\AppData\q")).set_flag(Flag::Rescan);
         assert!(run(Ok(lost)).is_none());
         assert!(dirty());
         let lost = notify::Event::new(EventKind::Modify(ModifyKind::Any)).set_flag(Flag::Rescan);
-        assert!(run(Ok(lost)).is_some());
+        assert!(run(Ok(lost)).unwrap().rescan);
         assert!(dirty());
 
-        // Ignored by the rescan logic, but could be an attribute change: dirty, not sent.
+        // Could be an attribute change: looked at, no more.
         for kind in [
             EventKind::Modify(ModifyKind::Any),
             EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
@@ -2172,8 +2334,8 @@ mod tests {
             EventKind::Modify(ModifyKind::Other),
             EventKind::Any,
         ] {
-            assert!(run(event(kind, r"C:\Users\x\Docs\a.txt")).is_none());
-            assert!(dirty(), "{kind:?}");
+            assert_eq!(run(event(kind, r"C:\Users\x\Docs\a.txt")), one(r"C:\Users\x\Docs\a.txt", false));
+            assert!(!dirty(), "{kind:?}");
         }
         // Content writes and reads cannot change the index.
         for kind in [EventKind::Modify(ModifyKind::Data(DataChange::Content)), EventKind::Access(AccessKind::Any)] {
@@ -2360,11 +2522,10 @@ mod tests {
 
     #[test]
     fn a_change_driven_scan_clears_what_the_watcher_marked() {
-        use notify::event::CreateKind;
         let p = watched_provider();
         *p.roots.lock().unwrap() = vec![PathBuf::from(r"C:\Users\x")];
-        let sent = on_watch_result(&p.watch_state, &p.roots, event(EventKind::Create(CreateKind::File), r"C:\Users\x\new.txt"));
-        assert!(sent.is_some());
+        let sent = on_watch_result(&p.watch_state, &p.roots, event(EventKind::Other, r"C:\Users\x\new.txt"));
+        assert!(sent.unwrap().rescan);
         assert!(p.watch_state.dirty.load(Ordering::SeqCst));
         // The throttled rescan the watcher thread starts is `refresh`: same path as here.
         let mut scans = 0;
