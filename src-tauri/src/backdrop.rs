@@ -85,6 +85,8 @@ pub fn response() -> Response<Vec<u8>> {
         .status(status)
         .header(header::CONTENT_TYPE, "image/bmp")
         .header(header::CACHE_CONTROL, "no-store")
+        // The page reads the pixels itself. Only Flick's own pages can reach the scheme.
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .body(body)
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
@@ -238,6 +240,7 @@ mod tests {
         let r = response();
         assert_eq!((r.status().as_u16(), r.body().as_slice()), (200, [1u8, 2, 3].as_slice()));
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");
+        assert_eq!(r.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
         clear();
         assert_eq!(response().status(), 404);
     }

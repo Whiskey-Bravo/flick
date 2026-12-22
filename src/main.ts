@@ -3,7 +3,8 @@ import "./styles.css";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { DARK, DEFAULT_APPEARANCE, GLASS_DARK_INK, applyAppearance, layoutHeight, menuViewHeight, svgDataUrl, themedSvg, type Appearance } from "./appearance";
-import { inkIsDark, installLens } from "./glass";
+import { bmpPixels, boxWithin, inkIsDark, type Box } from "./glass";
+import { GlassPane } from "./glassPane";
 import { HIGHLIGHT, LIST, pressed, settled, stepSpring, stretch, type Spring } from "./spring";
 import { builtinName, fallbackName, forgetFailedIcons, pickIconSrc, serverUrl } from "./icons";
 import {
@@ -79,9 +80,7 @@ const glassLayers = ["glass-back", "glass-tint"].map((name) => {
   layer.setAttribute("aria-hidden", "true");
   return layer;
 });
-glassLayers[0].append(document.createElement("i"));
 panel.append(...glassLayers, row, errorLine, listWrap, qrPanel, menuEl);
-const updateLens = installLens(panel, glassLayers[0], "flick-lens");
 
 // Bundled SVGs by name (src/icons/<name>.svg), as text: they are repainted in
 // the theme's text colour and shown as data URLs, made once per theme.
@@ -173,18 +172,67 @@ function renderIcon(item: Item): HTMLSpanElement {
 const wobbling = (): boolean =>
   document.documentElement.dataset.motion === "wobble" && !matchMedia("(prefers-reduced-motion: reduce)").matches;
 const ROW = 44;
-// The selected row is a small piece of glass of its own over the panel's:
-// what lies behind it is bent at its rim and lit a little. Its size is read
-// from the list, as the moving highlight is hidden when animations are off.
-const updateRowLens = installLens(panel, glassLayers[0], "flick-row-lens", { edge: 14, shift: 11, spread: [1.25, 1, 0.8] }, {
-  size: () => {
-    const pad = getComputedStyle(list);
-    const width = list.clientWidth - parseFloat(pad.paddingLeft) - parseFloat(pad.paddingRight);
-    const radius = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--row-radius")) || 0;
-    return [width, ROW, radius];
-  },
-  extra: " brightness(1.12)",
-});
+
+// ---- Glass: the pane follows the panel and the selected row ----
+// The pane is made when the Glass theme first comes on, and drawn again
+// whenever the panel or the row's piece of glass has moved. Without a
+// graphics card to draw on, the picture is shown soft but not bent.
+let pane: GlassPane | null = null;
+const plainPicture = document.createElement("i");
+let glassRadii = { panel: 0, row: 0 };
+let glassDrawn = "";
+let glassFrame = 0;
+// Frames in a row without a move, after which the watching stops.
+let glassStill = 0;
+const glassOn = (): boolean => document.documentElement.dataset.glass === "true";
+const boxOf = (el: Element): Box => {
+  const r = el.getBoundingClientRect();
+  return { x: r.left, y: r.top, w: r.width, h: r.height };
+};
+// True when something had moved since the last drawing.
+function drawGlass(): boolean {
+  if (!pane || !glassOn()) return false;
+  const w = panel.clientWidth;
+  const h = panel.clientHeight;
+  // The moving highlight, or the selected row itself when animations are off.
+  const piece = marker.offsetWidth > 0 ? marker : list.querySelector(".result.selected");
+  const at = piece ? boxWithin(boxOf(panel), w, boxOf(piece)) : { x: 0, y: 0, w: 0, h: 0 };
+  const key = [w, h, at.x.toFixed(2), at.y.toFixed(2), at.w.toFixed(2), at.h.toFixed(2)].join();
+  if (key === glassDrawn) return false;
+  glassDrawn = key;
+  pane.draw({ panel: { w, h, radius: glassRadii.panel }, row: { ...at, radius: glassRadii.row } });
+  return true;
+}
+// Draws now and keeps up with whatever is animating (springs or CSS alike)
+// until nothing has moved for a while.
+function followGlass() {
+  if (!pane || !glassOn()) return;
+  glassStill = 0;
+  drawGlass();
+  if (!glassFrame) glassFrame = requestAnimationFrame(glassStep);
+}
+function glassStep() {
+  glassStill = drawGlass() ? 0 : glassStill + 1;
+  glassFrame = glassStill < 12 ? requestAnimationFrame(glassStep) : 0;
+}
+new ResizeObserver(followGlass).observe(panel);
+function themeGlass() {
+  if (!glassOn()) return;
+  if (!pane) {
+    pane = new GlassPane(() => {
+      glassDrawn = "";
+      followGlass();
+    });
+    glassLayers[0].append(pane.canvas, plainPicture);
+  }
+  const root = getComputedStyle(document.documentElement);
+  glassRadii = {
+    panel: parseFloat(getComputedStyle(panel).borderTopLeftRadius) || 0,
+    row: parseFloat(root.getPropertyValue("--row-radius")) || 0,
+  };
+  glassDrawn = "";
+  followGlass();
+}
 // The list's border and padding around its rows.
 const LIST_EDGES = 9;
 let highlight: Spring = { x: 5, v: 0 };
@@ -212,6 +260,8 @@ function paintSprings() {
     marker.style.scale = s === 0 ? "" : `${(1 - s * 0.25).toFixed(4)} ${(1 + s).toFixed(4)}`;
   }
   list.style.height = `${Math.max(0, listTall.x).toFixed(2)}px`;
+  // In this same frame, so the glass never trails the row.
+  followGlass();
 }
 
 function onFrame(now: number) {
@@ -444,6 +494,7 @@ function render() {
   if (marker.hidden && !markerHidden) jumpNext = true;
   marker.hidden = markerHidden;
   moveTo(5 + at * 44, rows.length);
+  followGlass();
   // The grey preview, unless the text is too long to line it up with.
   const whole = completion(state);
   const fits = input.scrollWidth <= input.clientWidth;
@@ -839,8 +890,7 @@ const paint = () => {
     iconInk = colors.text;
     svgUrls.clear();
   }
-  updateLens();
-  updateRowLens();
+  themeGlass();
   render();
 };
 const themed = (a: Appearance) => {
@@ -852,11 +902,25 @@ listen<Appearance>("appearance:changed", (e) => themed(e.payload)).catch(listenF
 invoke<Appearance>("appearance").then(themed, () => {});
 
 // Glass only: the back end takes a picture of what is behind the bar just
-// before each show and says so here; the glass layers draw it. It is let go
+// before each show and says so here; the glass pane draws it. It is let go
 // when the bar hides.
-const setBackdrop = (id: number) => {
-  const url = id > 0 ? `url("http://flick-backdrop.localhost/${id}")` : "none";
-  document.documentElement.style.setProperty("--backdrop", url);
+let backdropId = 0;
+const setBackdrop = async (id: number) => {
+  backdropId = id;
+  const url = `http://flick-backdrop.localhost/${id}`;
+  const plain = id > 0 && !pane?.works;
+  document.documentElement.style.setProperty("--backdrop", plain ? `url("${url}")` : "none");
+  if (id === 0 || !pane?.works) {
+    pane?.show(null);
+    return;
+  }
+  const file = await fetch(url).then((r) => (r.ok ? r.arrayBuffer() : null), () => null);
+  // Hidden or shown again meanwhile: that picture is no longer the one.
+  if (backdropId !== id) return;
+  const picture = file && bmpPixels(file);
+  pane.show(picture ? { ...picture, format: "bgr", bottomFirst: true } : null);
+  glassDrawn = "";
+  followGlass();
 };
 listen<{ id: number; brightness: number }>("bar:backdrop", (e) => {
   setBackdrop(e.payload.id);

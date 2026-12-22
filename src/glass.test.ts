@@ -1,50 +1,42 @@
 import { describe, it, expect } from "vitest";
-import { LENS_EDGE, inkIsDark, lensFit, lensMap, refraction } from "./glass";
+import { LENS_EDGE, LENS_SHIFT, bmpPixels, boxWithin, inkIsDark, lensFit, lensShift, refraction } from "./glass";
 
 describe("glass", () => {
-  const W = 200;
-  const H = 120;
-  const map = lensMap(W, H, 22);
-  const at = (x: number, y: number) => [...map.slice((y * W + x) * 4, (y * W + x) * 4 + 4)];
+  const box = { x: 0, y: 0, w: 656, h: 430 };
+  const at = (x: number, y: number) => lensShift(x, y, box, 22, LENS_EDGE, LENS_SHIFT);
 
-  it("leaves the middle of the panel alone", () => {
-    expect(at(100, 60)).toEqual([128, 128, 128, 255]);
-    // Just past the edge zone, from every side.
-    expect(at(LENS_EDGE + 1, 60)).toEqual([128, 128, 128, 255]);
-    expect(at(100, H - LENS_EDGE - 2)).toEqual([128, 128, 128, 255]);
+  it("leaves the middle of the panel and everything outside it alone", () => {
+    for (const [x, y] of [[328, 215], [LENS_EDGE + 1, 215], [328, 430 - LENS_EDGE - 1], [-1, 215], [328, 431], [1, 1]]) {
+      expect(at(x, y).map(Math.abs)).toEqual([0, 0]);
+    }
   });
 
   it("pulls the rim's picture in from further inside", () => {
-    // Left rim: shifted right (red above 128), no vertical shift.
-    const left = at(0, 60);
-    expect(left[0]).toBeGreaterThan(220);
-    expect(left[1]).toBe(128);
-    // Right rim: shifted left.
-    expect(at(W - 1, 60)[0]).toBeLessThan(36);
-    // Top rim: shifted down; bottom rim: shifted up.
-    expect(at(100, 0)[1]).toBeGreaterThan(220);
-    expect(at(100, H - 1)[1]).toBeLessThan(36);
-    expect(at(100, 0)[0]).toBe(128);
+    expect(at(0, 215)[0]).toBeCloseTo(LENS_SHIFT, 5);
+    expect(at(656, 215)[0]).toBeCloseTo(-LENS_SHIFT, 5);
+    expect(at(328, 0)[1]).toBeCloseTo(LENS_SHIFT, 5);
+    expect(at(328, 430)[1]).toBeCloseTo(-LENS_SHIFT, 5);
+    expect(Math.abs(at(328, 0)[0])).toBe(0);
   });
 
   it("eases off smoothly towards the inside", () => {
-    const shifts = [0, 4, 8, 12, 16, 20].map((x) => at(x, 60)[0] - 128);
+    const shifts = [0, 4, 8, 16, 30, 50].map((x) => at(x, 215)[0]);
     for (let i = 1; i < shifts.length; i++) expect(shifts[i]).toBeLessThan(shifts[i - 1]);
     expect(shifts[shifts.length - 1]).toBeGreaterThanOrEqual(0);
   });
 
   it("bends a corner along its diagonal", () => {
-    // Near the top-left corner's curve: pushed right and down alike.
-    const [r, g] = at(8, 8);
-    expect(r).toBeGreaterThan(128);
-    expect(Math.abs(r - g)).toBeLessThanOrEqual(1);
+    const [x, y] = at(8, 8);
+    expect(x).toBeGreaterThan(0);
+    expect(x).toBeCloseTo(y, 6);
   });
 
-  it("is every pixel of the panel, opaque", () => {
-    expect(map.length).toBe(W * H * 4);
-    for (let i = 3; i < map.length; i += 4 * 97) expect(map[i]).toBe(255);
-    // A size of nothing still gives one pixel, not an error.
-    expect(lensMap(0, 0, 22).length).toBe(4);
+  it("bends a row where the row is, and nothing without one", () => {
+    const row = { x: 6, y: 100, w: 644, h: 44 };
+    expect(lensShift(300, 100, row, 16, 14, 11)[1]).toBeGreaterThan(5);
+    expect(lensShift(300, 122, row, 16, 14, 11).map(Math.abs)).toEqual([0, 0]);
+    expect(lensShift(300, 99, row, 16, 14, 11).map(Math.abs)).toEqual([0, 0]);
+    expect(lensShift(0, 0, { x: 0, y: 0, w: 0, h: 0 }, 16, 14, 11)).toEqual([0, 0]);
   });
 
   it("bends like a rounded glass edge: nothing inside, steep at the rim", () => {
@@ -60,6 +52,34 @@ describe("glass", () => {
     expect(lensFit(656, 430, LENS_EDGE)).toBe(1);
     expect(lensFit(656, 64, LENS_EDGE)).toBeCloseTo((64 * 0.22) / LENS_EDGE, 5);
     expect(lensFit(0, 0, LENS_EDGE)).toBe(0);
+  });
+
+  it("places a row in the panel's own pixels while both are scaled", () => {
+    // The opening animation has the panel at 92%.
+    const panel = { x: 38, y: 20, w: 656 * 0.92, h: 400 * 0.92 };
+    const row = { x: 38 + 6 * 0.92, y: 20 + 61 * 0.92, w: 644 * 0.92, h: 44 * 0.92 };
+    const at = boxWithin(panel, 656, row);
+    for (const [got, want] of [[at.x, 6], [at.y, 61], [at.w, 644], [at.h, 44]]) expect(got).toBeCloseTo(want, 6);
+    expect(boxWithin({ x: 0, y: 0, w: 0, h: 0 }, 0, row).w).toBe(0);
+  });
+
+  it("reads the pixels of the back end's picture where they lie", () => {
+    // 3 x 2, 24 bits, rows padded to 12 bytes: as bmp_from_bgra writes it.
+    const file = new ArrayBuffer(54 + 24);
+    const view = new DataView(file);
+    view.setUint16(0, 0x4d42, true);
+    view.setUint32(10, 54, true);
+    view.setInt32(18, 3, true);
+    view.setInt32(22, 2, true);
+    view.setUint16(28, 24, true);
+    view.setUint8(54, 7);
+    const got = bmpPixels(file);
+    expect([got?.width, got?.height, got?.bytes.length, got?.bytes[0]]).toEqual([3, 2, 24, 7]);
+    // Cut short, or no picture at all.
+    expect(bmpPixels(file.slice(0, 70))).toBeNull();
+    expect(bmpPixels(new ArrayBuffer(0))).toBeNull();
+    view.setUint16(28, 32, true);
+    expect(bmpPixels(file)).toBeNull();
   });
 
   it("writes in dark ink only on a light picture", () => {
