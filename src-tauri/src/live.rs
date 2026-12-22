@@ -366,7 +366,7 @@ mod session {
         if !kept.as_ref().is_some_and(|k| k.0 == on && k.1.size == (width, height)) {
             // The window has room for one layer: the old one goes first.
             *kept = None;
-            *kept = Some(Kept(on, Layer::new(&device, hwnd, (width, height))?));
+            *kept = Some(Kept(on, Layer::new(app, &device, hwnd, (width, height))?));
         }
         let layer = &mut kept.as_mut().ok_or_else(failed)?.1;
         open.session.StartCapture()?;

@@ -2,13 +2,28 @@
 //! drawn on the graphics card straight from the captured screen (glass.hlsl).
 //! Nothing of the picture passes through normal memory or the page, which is
 //! what keeps it close behind what it shows. live.rs feeds it.
+//!
+//! A captured picture is still one screen refresh late, which shows when
+//! something moves fast. So only the bent rim is made of it: the middle is
+//! Windows' own backdrop, which is never late, with the shader's tint and the
+//! selected row's light laid over it.
 
+use std::sync::mpsc;
+use std::time::Duration;
+
+use tauri::AppHandle;
 use windows::core::{s, Interface, Result, PCSTR};
+use windows::System::DispatcherQueue;
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_HOSTBACKDROPBRUSH};
+use windows::Win32::System::WinRT::Composition::{ICompositorDesktopInterop, ICompositorInterop};
+use windows::Win32::System::WinRT::{CreateDispatcherQueueController, DispatcherQueueOptions, DQTAT_COM_NONE, DQTYPE_THREAD_CURRENT};
+use windows::UI::Composition::Desktop::DesktopWindowTarget;
+use windows::UI::Composition::{CompositionRoundedRectangleGeometry, Compositor, ContainerVisual, SpriteVisual};
+use windows_numerics::{Vector2, Vector3};
 use windows::Win32::Foundation::{E_FAIL, HWND, TRUE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::DirectComposition::{DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget, IDCompositionVisual};
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
@@ -69,9 +84,98 @@ pub struct Layer {
     softening: ID3D11Buffer,
     counted: ID3D11Query,
     swap: IDXGISwapChain1,
-    composition: IDCompositionDevice,
-    target: IDCompositionTarget,
-    visual: IDCompositionVisual,
+    tree: Tree,
+}
+
+/// What Windows shows under the page: its backdrop in the panel's shape, and
+/// the shader's picture over it. Made and taken apart on the main thread,
+/// which hands every change on to Windows; the changes may come from any.
+struct Tree {
+    app: AppHandle,
+    target: DesktopWindowTarget,
+    root: ContainerVisual,
+    backdrop: SpriteVisual,
+    shape: CompositionRoundedRectangleGeometry,
+}
+
+impl Tree {
+    fn new(app: &AppHandle, hwnd: HWND, swap: &IDXGISwapChain1, size: (u32, u32)) -> Result<Tree> {
+        struct Sent(isize, IDXGISwapChain1);
+        // SAFETY: a swap chain is free-threaded.
+        unsafe impl Send for Sent {}
+        let (tell, answer) = mpsc::channel();
+        let (sent, handle) = (Sent(hwnd.0 as isize, swap.clone()), app.clone());
+        let _ = app.run_on_main_thread(move || {
+            let sent = sent;
+            let _ = tell.send(Tree::on_main(&handle, HWND(sent.0 as _), &sent.1, size));
+        });
+        answer.recv_timeout(Duration::from_secs(2)).map_err(|_| windows::core::Error::from(E_FAIL))?
+    }
+
+    fn on_main(app: &AppHandle, hwnd: HWND, swap: &IDXGISwapChain1, size: (u32, u32)) -> Result<Tree> {
+        if DispatcherQueue::GetForCurrentThread().is_err() {
+            let about = DispatcherQueueOptions {
+                dwSize: std::mem::size_of::<DispatcherQueueOptions>() as u32,
+                threadType: DQTYPE_THREAD_CURRENT,
+                apartmentType: DQTAT_COM_NONE,
+            };
+            // SAFETY: a valid description. The queue lives as long as the main
+            // thread, so its controller is never shut down.
+            std::mem::forget(unsafe { CreateDispatcherQueueController(about)? });
+        }
+        let on = TRUE;
+        // SAFETY: the attribute takes a BOOL.
+        unsafe { DwmSetWindowAttribute(hwnd, DWMWA_USE_HOSTBACKDROPBRUSH, (&on as *const windows::core::BOOL).cast(), 4)? };
+        let compositor = Compositor::new()?;
+        // SAFETY: the bar's live window; not topmost: behind its children,
+        // which the page is one of.
+        let target = unsafe { compositor.cast::<ICompositorDesktopInterop>()?.CreateDesktopWindowTarget(hwnd, false)? };
+        let root = compositor.CreateContainerVisual()?;
+        root.SetIsVisible(false)?;
+
+        let backdrop = compositor.CreateSpriteVisual()?;
+        backdrop.SetBrush(&compositor.CreateHostBackdropBrush()?)?;
+        let shape = compositor.CreateRoundedRectangleGeometry()?;
+        backdrop.SetClip(&compositor.CreateGeometricClipWithGeometry(&shape)?)?;
+
+        let glass = compositor.CreateSpriteVisual()?;
+        // SAFETY: a live swap chain made for composition.
+        let picture = unsafe { compositor.cast::<ICompositorInterop>()?.CreateCompositionSurfaceForSwapChain(swap)? };
+        glass.SetBrush(&compositor.CreateSurfaceBrushWithSurface(&picture)?)?;
+        glass.SetSize(Vector2 { X: size.0 as f32, Y: size.1 as f32 })?;
+
+        root.Children()?.InsertAtBottom(&backdrop)?;
+        root.Children()?.InsertAtTop(&glass)?;
+        target.SetRoot(&root)?;
+        Ok(Tree { app: app.clone(), target, root, backdrop, shape })
+    }
+
+    /// Fits the backdrop under the panel; a pixel inside it, so that only the
+    /// shader's smooth edge is seen.
+    fn place(&self, scene: &Scene) -> Result<()> {
+        let [left, top, scale, opacity] = scene.place;
+        let to_px = scene.ratio;
+        let size = Vector2 {
+            X: (scene.panel[0] * scale * to_px - 2.0).max(0.0),
+            Y: (scene.panel[1] * scale * to_px - 2.0).max(0.0),
+        };
+        let corner = (scene.panel[2] * scale * to_px - 1.0).max(0.0);
+        self.backdrop.SetOffset(Vector3 { X: left * to_px + 1.0, Y: top * to_px + 1.0, Z: 0.0 })?;
+        self.backdrop.SetSize(size)?;
+        self.backdrop.SetOpacity(opacity)?;
+        self.shape.SetSize(size)?;
+        self.shape.SetCornerRadius(Vector2 { X: corner, Y: corner })
+    }
+}
+
+impl Drop for Tree {
+    fn drop(&mut self) {
+        // The window has room for one: closed before the next is asked for.
+        let target = self.target.clone();
+        let _ = self.app.run_on_main_thread(move || {
+            let _ = target.Close();
+        });
+    }
 }
 
 fn made<T>(thing: Option<T>) -> Result<T> {
@@ -139,7 +243,7 @@ fn constants(device: &ID3D11Device, size: usize) -> Result<ID3D11Buffer> {
 impl Layer {
     /// A layer under the children of `hwnd`, `size` screen pixels large. It
     /// shows nothing until `show`.
-    pub fn new(device: &ID3D11Device, hwnd: HWND, size: (u32, u32)) -> Result<Layer> {
+    pub fn new(app: &AppHandle, device: &ID3D11Device, hwnd: HWND, size: (u32, u32)) -> Result<Layer> {
         // SAFETY: plain creation calls; everything is written to locals.
         unsafe {
             let context = device.GetImmediateContext()?;
@@ -179,11 +283,7 @@ impl Layer {
                 ..Default::default()
             };
             let swap = factory.CreateSwapChainForComposition(device, &about, None)?;
-            let composition: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            // Not topmost: behind the window's children, which the page is one of.
-            let target = composition.CreateTargetForHwnd(hwnd, false)?;
-            let visual = composition.CreateVisual()?;
-            visual.SetContent(&swap)?;
+            let tree = Tree::new(app, hwnd, &swap, size)?;
 
             let rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
             let bgra = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -205,9 +305,7 @@ impl Layer {
                 softening: constants(device, std::mem::size_of::<Soften>())?,
                 counted: made(counted)?,
                 swap,
-                composition,
-                target,
-                visual,
+                tree,
                 context,
             })
         }
@@ -215,11 +313,7 @@ impl Layer {
 
     /// Puts the layer on the window, once something is drawn, or takes it off.
     pub fn show(&self, on: bool) -> Result<()> {
-        // SAFETY: plain calls on live objects.
-        unsafe {
-            self.target.SetRoot(if on { Some(&self.visual) } else { None })?;
-            self.composition.Commit()
-        }
+        self.tree.root.SetIsVisible(on)
     }
 
     unsafe fn pass(&self, shader: &ID3D11PixelShader, from: [Option<ID3D11ShaderResourceView>; 2], to: &ID3D11RenderTargetView, size: (u32, u32)) {
@@ -282,6 +376,7 @@ impl Layer {
 
     /// Draws the glass and hands it to Windows for its next picture.
     pub fn draw(&self, scene: &Scene) -> Result<()> {
+        self.tree.place(scene)?;
         // SAFETY: `Scene` is laid out as the shader's; the back buffer is let
         // go before it is presented.
         unsafe {

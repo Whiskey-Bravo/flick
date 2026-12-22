@@ -18,6 +18,12 @@ static const float2 HOLD_DOWN = float2(0.24, 0.5);
 static const float2 HOLD_UP = float2(0.78, 0.24);
 static const float SATURATION = 1.1;
 
+// The middle, where Windows' own backdrop shows: how far in from the rim the
+// captured picture gives way to it, and the tint over it for the text, which
+// has to do there what `readable` does at the rim.
+static const float2 GIVE_WAY = float2(9.0, 26.0);
+static const float MIDDLE_VEIL = 0.36;
+
 Texture2D first : register(t0);
 Texture2D second : register(t1);
 SamplerState smooth_ : register(s0);
@@ -155,6 +161,23 @@ float3 edged(float3 c, Glass g, float3 around, float strength, float width) {
     return lerp(c, light, saturate(amount * strength));
 }
 
+// Colour laid over what is below: `over` holds colour times cover, and cover.
+void lay(inout float4 over, float3 c, float cover) {
+    over = float4(lerp(over.rgb, c, cover), lerp(over.a, 1.0, cover));
+}
+
+// The light and shade of `edged`, laid over instead of worked in.
+void edge_over(inout float4 over, Glass g, float strength, float width) {
+    if (g.depth < 0.0) return;
+    float facing = dot(g.lit, FROM);
+    float near_ = pow(max(facing, 0.0), 2.2), far_ = pow(max(-facing, 0.0), 3.0);
+    float l = max(g.depth - 0.35, 0.0) / (1.15 * width);
+    float b = (g.depth - 6.0 * width) / (5.0 * width);
+    lay(over, 0.0, exp(-b * b) * (0.10 + 0.16 * far_) * (darkInk > 0.5 ? 0.4 : 1.0));
+    float amount = exp(-l * l) * (0.20 + 0.85 * near_ + 0.55 * far_) + exp(-g.depth / (7.0 * width)) * (0.16 * near_ + 0.22 * far_);
+    lay(over, 1.0, saturate(amount * strength));
+}
+
 float4 bend(float4 at : SV_Position) : SV_Target {
     float2 p = (at.xy / ratio - place.xy) / place.z;
     Glass pane = glass(p, float4(0, 0, panel.xy), panel.z, LENS_EDGE, LENS_SHIFT);
@@ -187,5 +210,17 @@ float4 bend(float4 at : SV_Position) : SV_Target {
         float s = pane.depth / 0.8;
         c *= 1.0 - 0.16 * exp(-s * s);
     }
-    return float4(saturate(c) * cover, cover);
+    float4 over = 0;
+    lay(over, dark ? float3(1, 1, 1) : float3(0.078, 0.086, 0.11), MIDDLE_VEIL);
+    if (piece.depth > -900.0) {
+        if (piece.depth < 0.0) {
+            float s = max(-glass(p - float2(0.0, 2.0), row, rowRadius, ROW_EDGE, 0.0).depth, 0.0) / 5.0;
+            lay(over, 0.0, (dark ? 0.09 : 0.24) * exp(-s * s));
+        } else {
+            lay(over, dark ? 0.0 : 1.0, dark ? 0.06 : 0.13);
+            edge_over(over, piece, LIGHT * (dark ? 0.9 : 0.62), 0.7);
+        }
+    }
+    float middle = smoothstep(GIVE_WAY.x, GIVE_WAY.y, pane.depth);
+    return lerp(float4(saturate(c), 1.0), over, middle) * cover;
 }
