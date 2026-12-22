@@ -386,6 +386,8 @@ mod session {
         let (mut have, mut shown, mut drawn) = (false, false, Scene::default());
         let (mut told, mut told_at, mut ink_due) = (None, Instant::now(), false);
         let mut looked = RECT::default();
+        // Started once the bar's place is known: two requests at once would flicker.
+        let mut watch = None;
         loop {
             let moving = have && shared.read(MOVING) == 1;
             let mut arrived = false;
@@ -417,6 +419,7 @@ mod session {
             if now != looked {
                 layer.look_behind(now);
                 looked = now;
+                watch = watch.or_else(|| layer.watch());
             }
             let mut changed = false;
             if let Some((frame, piece)) = arrived.then(|| newest(pool)).flatten().zip(piece_on(area, now)) {
@@ -450,7 +453,6 @@ mod session {
             if ink_due && told_at.elapsed() >= INK_POLL {
                 ink_due = false;
                 told_at = Instant::now();
-                layer.look_behind(now);
                 let brightness = layer.brightness()?;
                 if told != Some(brightness) {
                     told = Some(brightness);

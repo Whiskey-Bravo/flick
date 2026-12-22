@@ -15,7 +15,10 @@ use windows::Win32::Graphics::Direct2D::Common::D2D1_BORDER_MODE_HARD;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::{GetCurrentThreadId, INFINITE};
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::Foundation::{E_FAIL, HWND, TRUE};
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
@@ -248,6 +251,103 @@ impl Behind {
     }
 }
 
+/// Asks Windows again where the open windows are. It shows what is in them
+/// live, but where they are only as it was when last asked.
+struct Look {
+    hwnd: HWND,
+    windows: isize,
+    update: UpdateWindows,
+    device: IDCompositionDesktopDevice,
+}
+
+// SAFETY: DirectComposition is free-threaded, and the rest are numbers.
+unsafe impl Send for Look {}
+
+impl Look {
+    fn again(&self) -> Result<()> {
+        // SAFETY: structs that outlive the call; a number that was let go is an error.
+        unsafe {
+            let mut bar = RECT::default();
+            GetWindowRect(self.hwnd, &mut bar)?;
+            let size = SIZE { cx: bar.right - bar.left, cy: bar.bottom - bar.top };
+            (self.update)(self.windows, std::ptr::null(), 0, &self.hwnd, 1, &bar, &size, 1).ok()?;
+            self.device.Commit()
+        }
+    }
+}
+
+/// Looks again the moment a window moves, opens, closes or comes to the front,
+/// on a thread of its own, until dropped.
+pub struct Watch {
+    thread: u32,
+    running: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Watch {
+    fn start(look: Look) -> Option<Watch> {
+        let (tell, answer) = std::sync::mpsc::channel();
+        let running = std::thread::Builder::new()
+            .name("flick-glass-watch".into())
+            .spawn(move || {
+                // SAFETY: a message queue is made before the thread's number is
+                // handed out; the hooks are let go on the thread that made them.
+                unsafe {
+                    let mut message = MSG::default();
+                    let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+                    let _ = tell.send(GetCurrentThreadId());
+                    let hook = |from, to| SetWinEventHook(from, to, None, Some(window_event), 0, 0, WINEVENT_OUTOFCONTEXT);
+                    let hooks = [
+                        hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+                        hook(EVENT_OBJECT_SHOW, EVENT_OBJECT_LOCATIONCHANGE),
+                        hook(EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
+                    ];
+                    'watching: loop {
+                        MsgWaitForMultipleObjects(None, false, INFINITE, QS_ALLINPUT);
+                        // Windows calls `window_event` from in here, once for each event waiting.
+                        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+                            if message.message == WM_QUIT {
+                                break 'watching;
+                            }
+                        }
+                        if MOVED.take() {
+                            let _ = look.again();
+                            // Asked twice for one picture, Windows now and
+                            // then leaves the windows out of it.
+                            let _ = DwmFlush();
+                        }
+                    }
+                    for hook in hooks {
+                        let _ = UnhookWinEvent(hook);
+                    }
+                }
+            })
+            .ok()?;
+        Some(Watch { thread: answer.recv().ok()?, running: Some(running) })
+    }
+}
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        // SAFETY: the thread's queue exists until it takes this message.
+        let _ = unsafe { PostThreadMessageW(self.thread, WM_QUIT, WPARAM(0), LPARAM(0)) };
+        if let Some(running) = self.running.take() {
+            let _ = running.join();
+        }
+    }
+}
+
+thread_local! {
+    static MOVED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+unsafe extern "system" fn window_event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    let inside = (EVENT_OBJECT_FOCUS..EVENT_OBJECT_LOCATIONCHANGE).contains(&event);
+    // The cursor and everything inside windows moves too.
+    if !inside && object == OBJID_WINDOW.0 && child == 0 && GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow() {
+        MOVED.set(true);
+    }
+}
+
 /// The part `from` of the desktop window, `size` large.
 fn desktop_at(from: RECT, size: SIZE) -> DWM_THUMBNAIL_PROPERTIES {
     const ENABLE_3D: u32 = 0x400_0000;
@@ -440,12 +540,18 @@ impl Layer {
         }
     }
 
-    /// Tells Windows which part of the screen the bar covers. Again now and
-    /// then: it takes that to notice windows that opened since.
+    /// Tells Windows which part of the screen the bar covers. `watch` does the rest.
     pub fn look_behind(&mut self, bar: RECT) {
         if self.tree.behind.as_ref().is_some_and(|b| b.look(bar).is_err()) {
             self.do_without();
         }
+    }
+
+    /// Keeps the windows in the middle where they are on the screen, until the
+    /// answer is dropped.
+    pub fn watch(&self) -> Option<Watch> {
+        let behind = self.tree.behind.as_ref()?;
+        Watch::start(Look { hwnd: behind.hwnd, windows: behind.windows.0, update: behind.update, device: self.tree.device.clone() })
     }
 
     /// Something Windows doesn't promise failed: the captured picture fills
