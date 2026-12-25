@@ -15,7 +15,7 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::{CF_HDROP, DROPEFFECT_COPY};
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
 use windows::Win32::UI::Shell::{
-    FileOperation, IFileOperation, IShellItem, SHCreateItemFromParsingName, SHObjectProperties, SHOpenWithDialog, DROPFILES,
+    FileOperation, IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, SHCreateItemFromParsingName, SHObjectProperties, SHOpenWithDialog, DROPFILES,
     FILEOPERATION_FLAGS, FOFX_RECYCLEONDELETE, FOF_ALLOWUNDO, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING,
     OAIF_EXEC, OPENASINFO, SHOP_FILEPATH,
 };
@@ -395,7 +395,107 @@ pub(crate) const NAME_TAKEN: &str = "A file with that name already exists";
 enum ShellError {
     /// The user said No (or cancelled) in a prompt Windows showed.
     Declined,
+    /// Another program has the item (or something in it) open.
+    InUse,
     Failed,
+}
+
+impl ShellError {
+    /// What a failed operation's `code` says.
+    fn of(code: windows::core::HRESULT) -> Self {
+        use windows::Win32::Foundation::{ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
+        use windows::Win32::UI::Shell::{COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC};
+        let in_use = [
+            COPYENGINE_E_SHARING_VIOLATION_SRC,
+            COPYENGINE_E_SHARING_VIOLATION_DEST,
+            ERROR_SHARING_VIOLATION.to_hresult(),
+            ERROR_LOCK_VIOLATION.to_hresult(),
+        ];
+        match code {
+            _ if declined(code) => ShellError::Declined,
+            _ if in_use.contains(&code) => ShellError::InUse,
+            _ => ShellError::Failed,
+        }
+    }
+
+    /// The error to show for `what` ("delete", "rename") of `path`; `no` when
+    /// it was the user's own No.
+    fn text(self, what: &str, path: &Path, no: &str) -> String {
+        match self {
+            ShellError::Declined => no.to_string(),
+            ShellError::InUse => format!("Couldn't {what} {}: it's open in another program", file_name_of(path)),
+            ShellError::Failed => format!("Couldn't {what} {}", file_name_of(path)),
+        }
+    }
+}
+
+/// Hears how each item of a shell operation ended. With no error window of
+/// its own, Windows reports an item it could not touch as "aborted", the same
+/// as a No from the user; only this tells them apart.
+#[windows::core::implement(IFileOperationProgressSink)]
+struct Ending(std::rc::Rc<std::cell::Cell<windows::core::HRESULT>>);
+
+impl Ending_Impl {
+    fn ended(&self, code: windows::core::HRESULT) -> windows::core::Result<()> {
+        if code.is_err() {
+            self.0.set(code);
+        }
+        Ok(())
+    }
+}
+
+type Item<'a> = windows::core::Ref<'a, IShellItem>;
+
+#[allow(clippy::too_many_arguments)]
+impl IFileOperationProgressSink_Impl for Ending_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn FinishOperations(&self, _: windows::core::HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PreRenameItem(&self, _: u32, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostRenameItem(&self, _: u32, _: Item, _: &PCWSTR, code: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
+        self.ended(code)
+    }
+    fn PreMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostMoveItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, code: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
+        self.ended(code)
+    }
+    fn PreCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostCopyItem(&self, _: u32, _: Item, _: Item, _: &PCWSTR, code: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
+        self.ended(code)
+    }
+    fn PreDeleteItem(&self, _: u32, _: Item) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostDeleteItem(&self, _: u32, _: Item, code: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
+        self.ended(code)
+    }
+    fn PreNewItem(&self, _: u32, _: Item, _: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PostNewItem(&self, _: u32, _: Item, _: &PCWSTR, _: &PCWSTR, _: u32, _: windows::core::HRESULT, _: Item) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn UpdateProgress(&self, _: u32, _: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether an operation's error code means the user said No or cancelled.
@@ -411,7 +511,7 @@ fn declined(code: windows::core::HRESULT) -> bool {
 fn shell_operation(
     path: &Path,
     flags: FILEOPERATION_FLAGS,
-    queue: impl FnOnce(&IFileOperation, &IShellItem) -> windows::core::Result<()>,
+    queue: impl FnOnce(&IFileOperation, &IShellItem, &IFileOperationProgressSink) -> windows::core::Result<()>,
 ) -> Result<(), ShellError> {
     let name = wide(path);
     let failed = |_| ShellError::Failed;
@@ -426,9 +526,15 @@ fn shell_operation(
                 let _ = op.SetOwnerWindow(owner);
             }
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).map_err(failed)?;
-            queue(&op, &item).map_err(failed)?;
-            if let Err(e) = op.PerformOperations() {
-                return Err(if declined(e.code()) { ShellError::Declined } else { ShellError::Failed });
+            let ended = std::rc::Rc::new(std::cell::Cell::new(windows::core::HRESULT(0)));
+            let sink: IFileOperationProgressSink = Ending(ended.clone()).into();
+            queue(&op, &item, &sink).map_err(failed)?;
+            let done = op.PerformOperations();
+            if ended.get().is_err() {
+                return Err(ShellError::of(ended.get()));
+            }
+            if let Err(e) = done {
+                return Err(ShellError::of(e.code()));
             }
             if op.GetAnyOperationsAborted().map_err(failed)?.as_bool() {
                 return Err(ShellError::Declined);
@@ -546,10 +652,8 @@ impl FileOps for SystemFileOps {
     /// is held open meanwhile. A No there is [`DELETE_DECLINED`].
     fn recycle(&self, path: &Path) -> Result<(), String> {
         let flags = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_WANTNUKEWARNING | FOF_NOERRORUI | FOF_SILENT;
-        crate::window::holding_open(|| shell_operation(path, flags, |op, item| unsafe { op.DeleteItem(item, None) })).map_err(|e| match e {
-            ShellError::Declined => DELETE_DECLINED.to_string(),
-            ShellError::Failed => format!("Couldn't delete {}", file_name_of(path)),
-        })
+        crate::window::holding_open(|| shell_operation(path, flags, |op, item, sink| unsafe { op.DeleteItem(item, sink) }))
+            .map_err(|e| e.text("delete", path, DELETE_DECLINED))
     }
 
     /// No FOF_NOCONFIRMATION: should the name be taken after all (it was
@@ -564,11 +668,8 @@ impl FileOps for SystemFileOps {
         }
         let flags = FOF_NOERRORUI | FOF_SILENT;
         let new = wide_str(new_name);
-        crate::window::holding_open(|| shell_operation(path, flags, |op, item| unsafe { op.RenameItem(item, PCWSTR(new.as_ptr()), None) }))
-            .map_err(|e| match e {
-                ShellError::Declined => RENAME_DECLINED.to_string(),
-                ShellError::Failed => format!("Couldn't rename {}", file_name_of(path)),
-            })?;
+        crate::window::holding_open(|| shell_operation(path, flags, |op, item, sink| unsafe { op.RenameItem(item, PCWSTR(new.as_ptr()), sink) }))
+            .map_err(|e| e.text("rename", path, RENAME_DECLINED))?;
         Ok(target)
     }
 }
@@ -666,6 +767,32 @@ mod tests {
     fn menu_on_a_drive_root_drops_changes() {
         assert_eq!(menu(true, false, true, false), [OpenFolder, OpenTerminal, CopyPath, Properties, MoreOptions]);
         assert_eq!(menu(true, true, true, false), [OpenFolder, OpenTerminal, CopyPath, Properties, MoreOptions]);
+    }
+
+    #[test]
+    fn a_file_in_use_is_told_from_a_no() {
+        use windows::core::HRESULT;
+        let of = |code: u32| ShellError::of(HRESULT(code as i32)).text("delete", Path::new(r"C:\d\a.txt"), "no");
+        assert_eq!(of(0x8027_0027), "Couldn't delete a.txt: it's open in another program");
+        assert_eq!(of(0x8007_0020), "Couldn't delete a.txt: it's open in another program");
+        assert_eq!(of(0x8027_0000), "no");
+        assert_eq!(of(0x8000_4005), "Couldn't delete a.txt");
+    }
+
+    /// Real calls on a scratch file that this test itself holds open.
+    #[test]
+    #[ignore]
+    fn windows_says_when_a_file_is_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.txt");
+        std::fs::write(&path, "x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert_eq!(SystemFileOps.recycle(&path).unwrap_err(), "Couldn't delete held.txt: it's open in another program");
+        assert_eq!(SystemFileOps.rename(&path, "new.txt").unwrap_err(), "Couldn't rename held.txt: it's open in another program");
+        drop(held);
+        assert_eq!(SystemFileOps.rename(&path, "new.txt").unwrap(), dir.path().join("new.txt"));
+        assert!(dir.path().join("new.txt").exists());
     }
 
     #[test]
