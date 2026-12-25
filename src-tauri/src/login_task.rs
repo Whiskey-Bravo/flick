@@ -73,6 +73,11 @@ pub trait LoginStart: Send + Sync {
     fn run_value(&self) -> bool;
     /// Whether a file exists at `p`.
     fn exe_exists(&self, p: &Path) -> bool;
+    /// Whether `exe` is Flick as the installer put it there: its uninstaller is
+    /// next to it. A copy from a build folder has none.
+    fn installed(&self, exe: &Path) -> bool {
+        self.exe_exists(&exe.with_file_name("uninstall.exe"))
+    }
     /// Writes the Run value pointing at `exe` (quoted).
     fn set_run_value(&self, exe: &Path) -> Result<(), String>;
     /// Removes the Run value; Ok when there is none.
@@ -141,17 +146,16 @@ fn set_locked(s: &dyn LoginStart, on: bool, exe: &Path) -> bool {
     is_enabled(s)
 }
 
-/// Moves an existing install over: a Run value, or a task whose exe is gone,
-/// becomes a task for `exe`. With neither present nothing happens, so a user
+/// Moves an existing install over: a Run value, or a task whose exe is gone or
+/// was never installed (a test copy's), becomes a task for `exe`. With neither present nothing happens, so a user
 /// who had Start at login off keeps it off; a Run value switched off in Task
 /// Manager doesn't count as present (and is left alone: removing it would
-/// make the entry vanish from Task Manager's list). A task for another exe
-/// that still exists is left alone: another copy of Flick doesn't take it
-/// over, only Settings or the tray do.
+/// make the entry vanish from Task Manager's list). A task for another
+/// installed Flick is left alone: only Settings or the tray take that over.
 pub fn migrate(s: &dyn LoginStart, exe: &Path) {
     let _change = CHANGE.lock().unwrap_or_else(|e| e.into_inner());
     let stale_task = match s.task_path() {
-        Ok(Some(path)) => !same_path(&path, exe) && (path.as_os_str().is_empty() || !s.exe_exists(&path)),
+        Ok(Some(path)) => !same_path(&path, exe) && (path.as_os_str().is_empty() || !s.exe_exists(&path) || !s.installed(&path)),
         _ => false,
     };
     if stale_task || s.run_value() {
@@ -161,8 +165,12 @@ pub fn migrate(s: &dyn LoginStart, exe: &Path) {
 
 /// What a start does: the first run (or a restore after a manual upgrade,
 /// see `restore_marker`) turns Start at login on, any other start moves an
-/// old install over (`migrate`). Returns whether it is on afterwards.
+/// old install over (`migrate`). A copy that isn't installed changes nothing.
+/// Returns whether it is on afterwards.
 pub fn at_start(s: &dyn LoginStart, turn_on: bool, exe: &Path) -> bool {
+    if !s.installed(exe) {
+        return is_enabled(s);
+    }
     if turn_on {
         return set(s, true, exe);
     }
@@ -516,6 +524,11 @@ mod tests {
             self.0.lock().unwrap().existing.push(PathBuf::from(p));
             self
         }
+        /// `exe` is there with its uninstaller.
+        fn installed_at(self, exe: &str) -> Self {
+            let uninstaller = Path::new(exe).with_file_name("uninstall.exe");
+            self.existing(exe).existing(uninstaller.to_str().unwrap())
+        }
         fn failing_register(self) -> Self {
             self.0.lock().unwrap().fail_register = true;
             self
@@ -554,7 +567,7 @@ mod tests {
 
     #[test]
     fn at_start_first_run_turns_it_on() {
-        let fake = FakeLoginStart::default();
+        let fake = FakeLoginStart::default().installed_at(r"C:\Flick\flick.exe");
         assert!(at_start(&fake, true, Path::new(r"C:\Flick\flick.exe")));
         assert_eq!(fake.task(), Some(PathBuf::from(r"C:\Flick\flick.exe")));
     }
@@ -562,14 +575,26 @@ mod tests {
     #[test]
     fn at_start_later_keeps_off_off_and_moves_old_installs() {
         let exe = Path::new(r"C:\Flick\flick.exe");
-        let off = FakeLoginStart::default();
+        let off = FakeLoginStart::default().installed_at(r"C:\Flick\flick.exe");
         assert!(!at_start(&off, false, exe));
         assert_eq!(off.task(), None);
         assert!(!off.run());
-        let old = FakeLoginStart::with(None, true);
+        let old = FakeLoginStart::with(None, true).installed_at(r"C:\Flick\flick.exe");
         assert!(at_start(&old, false, exe));
         assert_eq!(old.task(), Some(exe.to_path_buf()));
         assert!(!old.run());
+    }
+
+    #[test]
+    fn a_test_copy_never_takes_the_login_entry_and_the_installed_one_takes_it_back() {
+        const BUILT: &str = r"C:\src\target\release\flick.exe";
+        let f = FakeLoginStart::with(Some(EXE), false).installed_at(EXE).existing(BUILT);
+        assert!(at_start(&f, true, Path::new(BUILT)), "on, as it was");
+        assert_eq!(f.task(), Some(PathBuf::from(EXE)));
+        // Taken over by an older version's test copy, which still exists.
+        let f = FakeLoginStart::with(Some(BUILT), false).installed_at(EXE).existing(BUILT);
+        assert!(at_start(&f, false, Path::new(EXE)));
+        assert_eq!(f.task(), Some(PathBuf::from(EXE)));
     }
 
     #[test]
@@ -596,7 +621,7 @@ mod tests {
     #[test]
     fn a_restore_after_a_manual_upgrade_turns_it_back_on() {
         // The old version's uninstaller removed the task and left the marker.
-        let after_upgrade = FakeLoginStart::default();
+        let after_upgrade = FakeLoginStart::default().installed_at(EXE);
         assert!(at_start(&after_upgrade, true, Path::new(EXE)));
         assert_eq!(after_upgrade.task(), Some(PathBuf::from(EXE)));
     }
@@ -734,7 +759,7 @@ mod tests {
     #[test]
     fn migrate_leaves_a_task_for_another_exe_that_still_exists() {
         // A second install (or a portable copy) must not steal the task.
-        let f = FakeLoginStart::with(Some(r"C:\Old\flick.exe"), false).existing(r"C:\Old\flick.exe");
+        let f = FakeLoginStart::with(Some(r"C:\Old\flick.exe"), false).installed_at(r"C:\Old\flick.exe");
         migrate(&f, Path::new(EXE));
         assert_eq!(f.task(), Some(PathBuf::from(r"C:\Old\flick.exe")));
         assert!(!f.log().iter().any(|c| c.starts_with("register_task")));
