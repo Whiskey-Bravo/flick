@@ -1,11 +1,12 @@
 //! Pins: items the user pinned, in pin order, persisted to `pins.json`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::file_ops::{moved_id, same_item};
-use crate::ranking::{load_json, save_json_durable};
+use crate::ranking::{read_json, save_json_durable};
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
 struct Pin {
@@ -23,15 +24,36 @@ pub struct Pins {
     pins: Mutex<Vec<Pin>>,
     save_lock: Mutex<()>,
     path: PathBuf,
+    /// The file is there but could not be read yet.
+    unread: AtomicBool,
 }
 
 impl Pins {
     /// Missing or corrupt file -> empty (a corrupt one is kept as `.corrupt`).
     pub fn load(path: PathBuf) -> Self {
-        let pins = load_json::<PinsFile>(&path)
-            .map(|f| f.pins)
-            .unwrap_or_default();
-        Self { pins: Mutex::new(pins), save_lock: Mutex::new(()), path }
+        let read = read_json::<PinsFile>(&path);
+        let unread = AtomicBool::new(read.is_err());
+        let pins = read.ok().flatten().map(|f| f.pins).unwrap_or_default();
+        Self { pins: Mutex::new(pins), save_lock: Mutex::new(()), path, unread }
+    }
+
+    /// Before a change, with `save_lock` held: when the file could not be read
+    /// at start, its pins are read now, so that they are not written over.
+    fn catch_up(&self) {
+        if !self.unread.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(read) = read_json::<PinsFile>(&self.path) {
+            *self.pins.lock().unwrap_or_else(|e| e.into_inner()) = read.map(|f| f.pins).unwrap_or_default();
+            self.unread.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// A failed save is ignored: the in-memory state is kept.
+    fn save(&self, pins: Vec<Pin>) {
+        if !self.unread.load(Ordering::SeqCst) {
+            let _ = save_json_durable(&self.path, &PinsFile { version: 1, pins });
+        }
     }
 
     /// Pins or unpins; returns the new pinned state. New pins go last.
@@ -39,6 +61,7 @@ impl Pins {
     /// released before the disk write; writers are serialised.
     pub fn toggle(&self, provider: &str, id: &str) -> bool {
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.catch_up();
         let (now_pinned, snapshot) = {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             let pin = Pin { provider: provider.into(), id: id.into() };
@@ -54,7 +77,7 @@ impl Pins {
             };
             (now_pinned, pins.clone())
         };
-        let _ = save_json_durable(&self.path, &PinsFile { version: 1, pins: snapshot });
+        self.save(snapshot);
         now_pinned
     }
 
@@ -62,6 +85,7 @@ impl Pins {
     /// pin. Saved like `toggle`.
     pub fn move_pin(&self, provider: &str, id: &str, up: bool) {
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.catch_up();
         let snapshot = {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             let Some(i) = pins.iter().position(|p| p.provider == provider && p.id == id) else {
@@ -72,7 +96,7 @@ impl Pins {
             pins.swap(i, j);
             pins.clone()
         };
-        let _ = save_json_durable(&self.path, &PinsFile { version: 1, pins: snapshot });
+        self.save(snapshot);
     }
 
     /// The item `old` (and anything below it, for a folder) is now at `new`:
@@ -80,6 +104,7 @@ impl Pins {
     /// one already there is dropped. Saved like `toggle`.
     pub fn rename(&self, old: &str, new: &str) {
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.catch_up();
         let snapshot = {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             let mut changed = false;
@@ -101,12 +126,13 @@ impl Pins {
             *pins = seen;
             pins.clone()
         };
-        let _ = save_json_durable(&self.path, &PinsFile { version: 1, pins: snapshot });
+        self.save(snapshot);
     }
 
     /// Unpins the item `id`, of every provider. Saved like `toggle`.
     pub fn forget(&self, id: &str) {
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.catch_up();
         let snapshot = {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             let before = pins.len();
@@ -116,7 +142,7 @@ impl Pins {
             }
             pins.clone()
         };
-        let _ = save_json_durable(&self.path, &PinsFile { version: 1, pins: snapshot });
+        self.save(snapshot);
     }
 
     pub fn is_pinned(&self, provider: &str, id: &str) -> bool {
@@ -137,6 +163,22 @@ mod tests {
 
     fn pair(p: &str, i: &str) -> (String, String) {
         (p.to_string(), i.to_string())
+    }
+
+    #[test]
+    fn pins_that_could_not_be_read_are_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pins.json");
+        Pins::load(path.clone()).toggle("apps", "a");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let p = Pins::load(path.clone());
+        assert!(p.list().is_empty());
+        p.toggle("apps", "b"); // still held: not saved
+        drop(held);
+        assert_eq!(Pins::load(path.clone()).list(), [pair("apps", "a")]);
+        assert!(p.toggle("apps", "c"));
+        assert_eq!(Pins::load(path).list(), [pair("apps", "a"), pair("apps", "c")]);
     }
 
     #[test]

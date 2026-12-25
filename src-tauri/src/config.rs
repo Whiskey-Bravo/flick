@@ -510,6 +510,9 @@ pub struct ShortcutDef {
 pub struct Loaded {
     pub config: Config,
     pub error: Option<String>,
+    /// The file is there but could not be used, and there is no last good
+    /// config: `config` is [`cautious`].
+    pub paused: bool,
 }
 
 /// The `history` lines of [`DEFAULT_FILE`], and what a new install gets instead.
@@ -530,9 +533,12 @@ pub fn first_file() -> String {
 }
 
 /// `%APPDATA%\Flick\config.toml` (falls back to a relative `Flick\config.toml`).
+/// Looked up once: a later change of the environment (env_refresh.rs) must not
+/// move a copy of Flick that was started with a folder of its own.
 pub fn config_path() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default();
-    base.join("Flick").join("config.toml")
+    static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let find = || std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_default().join("Flick").join("config.toml");
+    PATH.get_or_init(find).clone()
 }
 
 /// Parses config text into a `Config`. Errors are short, with a line number when known.
@@ -748,14 +754,43 @@ fn check_choices(def: &ShortcutDef) -> Result<(), String> {
     Ok(())
 }
 
-/// Reads the file. On error keeps `last_good` (or `Config::default()`) and returns the message.
+/// What to go by when the file is there but can't be used at start: what the
+/// user may have switched off for privacy is off, unless the file, readable as
+/// plain TOML, shows that it isn't.
+fn cautious(text: Option<&str>) -> Config {
+    let table = text.and_then(|t| t.parse::<toml::Table>().ok());
+    let on = |key: &str| table.as_ref().is_some_and(|t| t.get(key).is_none_or(|v| v.as_bool() == Some(true)));
+    Config { online: on("online"), check_updates: on("check_updates"), history: on("history"), ..Config::default() }
+}
+
+/// Reads the file; at start (`patient`) tries for half a second when another
+/// program holds it.
+fn read(path: &Path, patient: bool) -> std::io::Result<String> {
+    let mut tries = if patient { 5 } else { 0 };
+    loop {
+        match std::fs::read_to_string(path) {
+            Err(e) if tries > 0 && !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Reads the file. On error keeps `last_good` (or [`cautious`]) and returns the message.
 /// Creates the file (and its folder) with commented defaults if it does not exist.
 pub fn load(path: &Path, last_good: Option<&Config>) -> Loaded {
-    let fallback = || last_good.cloned().unwrap_or_default();
-    match std::fs::read_to_string(path) {
+    let good = |config| Loaded { config, error: None, paused: false };
+    let unusable = |text: Option<&str>, error: String| Loaded {
+        config: last_good.cloned().unwrap_or_else(|| cautious(text)),
+        error: Some(error),
+        paused: last_good.is_none(),
+    };
+    match read(path, last_good.is_none()) {
         Ok(text) => match parse(&text) {
-            Ok(config) => Loaded { config, error: None },
-            Err(e) => Loaded { config: fallback(), error: Some(format!("config.toml: {e}")) },
+            Ok(config) => good(config),
+            Err(e) => unusable(Some(&text), format!("config.toml: {e}")),
         },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // Only the very first start (no last good config) switches past
@@ -764,16 +799,18 @@ pub fn load(path: &Path, last_good: Option<&Config>) -> Loaded {
             let text = if last_good.is_none() { first_file() } else { DEFAULT_FILE.to_string() };
             match create(path, &text) {
                 Ok(text) => match parse(&text) {
-                    Ok(config) => Loaded { config, error: None },
-                    Err(e) => Loaded { config: fallback(), error: Some(format!("config.toml: {e}")) },
+                    Ok(config) => good(config),
+                    Err(e) => unusable(Some(&text), format!("config.toml: {e}")),
                 },
                 Err(e) => Loaded {
-                    config: fallback(),
+                    // There is no file, so nothing in it was switched off.
+                    config: last_good.cloned().unwrap_or_default(),
                     error: Some(format!("config.toml: could not create: {e}")),
+                    paused: false,
                 },
             }
         }
-        Err(e) => Loaded { config: fallback(), error: Some(format!("config.toml: could not read: {e}")) },
+        Err(e) => unusable(None, format!("config.toml: could not read: {e}")),
     }
 }
 
@@ -993,12 +1030,12 @@ run = \"notepad\"").unwrap();
     }
 
     #[test]
-    fn invalid_toml_without_last_good_uses_defaults_and_reports() {
+    fn invalid_toml_without_last_good_uses_careful_defaults_and_reports() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("config.toml");
         std::fs::write(&p, "hotkey = = =").unwrap();
         let l = load(&p, None);
-        assert_eq!(l.config, Config::default());
+        assert_eq!(l.config, Config { online: false, check_updates: false, history: false, ..Config::default() });
         assert!(l.error.unwrap().starts_with("config.toml: line 1:"));
     }
 
@@ -1049,6 +1086,31 @@ run = \"notepad\"").unwrap();
         std::fs::write(&p, "hotkey = \"Ctrl+J\"").unwrap();
         assert_eq!(create(&p, DEFAULT_FILE).unwrap(), "hotkey = \"Ctrl+J\"");
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "hotkey = \"Ctrl+J\"");
+    }
+
+    #[test]
+    fn a_config_unusable_at_start_leaves_off_what_may_have_been_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        let at_start = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            let l = load(&p, None);
+            assert!(l.error.is_some() && l.paused, "{text}");
+            (l.config.online, l.config.check_updates, l.config.history)
+        };
+        assert_eq!(at_start("online = tru"), (false, false, false), "not TOML: nothing is known");
+        assert_eq!(at_start("online = false\nhotkey = 5"), (false, true, true), "TOML: what it says counts");
+        std::fs::write(&p, "online = true").unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&p).unwrap();
+        let l = load(&p, None);
+        assert!(l.paused && !l.config.online && !l.config.history && !l.config.check_updates);
+        // Later the last good one counts.
+        let good = Config::default();
+        let l = load(&p, Some(&good));
+        assert!(!l.paused && l.config == good);
+        drop(held);
+        assert!(load(&p, None).error.is_none());
     }
 
     #[test]

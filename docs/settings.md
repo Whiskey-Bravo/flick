@@ -41,7 +41,7 @@ A wrong `theme`, `animations` or colour is a config error like any other: Flick 
 
 ## Updates
 
-Flick looks for a new version 10 seconds after it starts and then once a day. When one is found, the first row of the empty bar reads "Update to x.y" with "Enter to install and restart" under it, and the tray menu gets an Update to x.y item. Enter downloads it, installs it and restarts Flick; nothing installs unless you say so. Start at login and your settings are kept. If it fails, the bar says "Update failed" with the reason and the current version keeps running. Only updates signed with the project's key are installed.
+Flick looks for a new version 10 seconds after it starts and then once a day; a check that fails, for example with no network yet, is tried again within the hour. When one is found, the first row of the empty bar reads "Update to x.y" with "Enter to install and restart" under it, and the tray menu gets an Update to x.y item. Enter downloads it, installs it and restarts Flick; nothing installs unless you say so. Start at login and your settings are kept. If it fails, the bar says "Update failed" with the reason and the current version keeps running. Only updates signed with the project's key are installed.
 
 Set `check_updates = false` to stop the automatic checks (`online = false` stops them too). Check now in Settings, Updates still works.
 
@@ -79,6 +79,6 @@ open = "https://docs.rs"
 <details>
 <summary>When changes take effect, and errors</summary>
 
-Changes are picked up as soon as you save the file; changed `file_roots` are searched again in the background. If the file has an error, Flick keeps the last good settings and shows the error in the bar. If the hotkey is not a valid shortcut or is in use by another program, a Windows notification says so once, and the bar and the tray tooltip keep saying it; the tray icon carries an amber dot until the hotkey works again. Without WSL, `>` commands are not offered, whatever `wsl_distro` says.
+Changes are picked up as soon as you save the file; changed `file_roots` are searched again in the background. If the file has an error, Flick keeps the last good settings and shows the error in the bar. When Flick starts and can't use the file, online answers, update checks and history stay off until it is right again, unless the file still shows that they are on; saved history is kept. If the hotkey is not a valid shortcut or is in use by another program, a Windows notification says so once, and the bar and the tray tooltip keep saying it; the tray icon carries an amber dot until the hotkey works again. Without WSL, `>` commands are not offered, whatever `wsl_distro` says.
 
 </details>

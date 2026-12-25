@@ -139,18 +139,39 @@ fn temp_path(path: &Path) -> PathBuf {
     PathBuf::from(tmp)
 }
 
-/// Reads the JSON file at `path`; None when it is missing, unreadable or does
-/// not parse. A file that was read but does not parse is renamed to
-/// `<name>.corrupt` first, so the next save cannot write over what is left of it.
+/// [`read_json`] for files Flick can build up again: unreadable counts as missing.
 pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
-    let bytes = std::fs::read(path).ok()?;
+    read_json(path).ok().flatten()
+}
+
+/// Reads the JSON file at `path`; None when it is missing or does not parse. A
+/// file that was read but does not parse is renamed to `<name>.corrupt` first,
+/// so the next save cannot write over what is left of it. An error when it is
+/// there but can't be read, even after a quarter of a second (a virus scanner
+/// or a backup holds it): it must not be written over.
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> std::io::Result<Option<T>> {
+    let mut tries = 5;
+    let bytes = loop {
+        match std::fs::read(path) {
+            Ok(bytes) => break bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) if tries == 0 => return Err(e),
+            Err(_) => tries -= 1,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
     let parsed = serde_json::from_slice::<T>(&bytes).ok();
     if parsed.is_none() {
-        let mut aside = path.to_path_buf().into_os_string();
-        aside.push(".corrupt");
-        let _ = std::fs::rename(path, PathBuf::from(aside));
+        set_aside(path);
     }
-    parsed
+    Ok(parsed)
+}
+
+/// Renames a file whose contents Flick can't use to `<name>.corrupt`.
+pub(crate) fn set_aside(path: &Path) {
+    let mut aside = path.to_path_buf().into_os_string();
+    aside.push(".corrupt");
+    let _ = std::fs::rename(path, PathBuf::from(aside));
 }
 
 fn key(provider: &str, id: &str) -> String {

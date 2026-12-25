@@ -18,15 +18,22 @@ pub fn env_of<I: IntoIterator<Item = (String, String)>>(pairs: I) -> Env {
     pairs.into_iter().map(|(name, value)| (name.to_uppercase(), (name, value))).collect()
 }
 
+/// Where a program keeps its files. A copy of Flick that is tried out is
+/// started with its own, which a change of some other variable must not undo.
+const FOLDERS: [&str; 5] = ["APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP"];
+
 /// What to change in Flick's environment `current` now that Windows' fresh
 /// environment is `fresh` (it was `before` at the last look): every variable
-/// of `fresh` whose value differs is set, and a variable that was in `before`
+/// of `fresh` whose value differs is set ([`FOLDERS`] only when Windows changed them), and a variable that was in `before`
 /// but is gone from `fresh` (the user deleted it) is removed. Variables that
 /// never came from Windows' settings (Flick was started with them) stay.
 pub fn changes(current: &Env, before: &Env, fresh: &Env) -> (Vec<(String, String)>, Vec<String>) {
     let set = fresh
         .iter()
-        .filter(|(key, (_, value))| current.get(*key).map(|(_, v)| v) != Some(value))
+        .filter(|(key, (_, value))| {
+            let not = |env: &Env| env.get(*key).map(|(_, v)| v) != Some(value);
+            not(current) && (not(before) || !FOLDERS.contains(&key.as_str()))
+        })
         .map(|(_, (name, value))| (name.clone(), value.clone()))
         .collect();
     let remove = before
@@ -169,6 +176,15 @@ mod tests {
         let (set, remove) = changes(&current, &before, &fresh);
         assert_eq!(set, [("JAVA_HOME".to_string(), r"C:\Java".to_string()), ("Path".to_string(), r"C:\Windows;C:\Tools".to_string())]);
         assert!(remove.is_empty());
+    }
+
+    #[test]
+    fn folders_flick_was_started_with_stay_until_windows_changes_them() {
+        let current = env(&[("APPDATA", r"C:\Scratch"), ("Path", r"C:\Windows")]);
+        let before = env(&[("APPDATA", r"C:\Users\u\Roaming"), ("Path", r"C:\Windows")]);
+        let mut fresh = before.clone();
+        fresh.insert("PATH".into(), ("Path".into(), r"C:\Windows;C:\Tools".into()));
+        assert_eq!(changes(&current, &before, &fresh).0, [("Path".to_string(), r"C:\Windows;C:\Tools".to_string())]);
     }
 
     #[test]

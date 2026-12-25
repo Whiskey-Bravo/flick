@@ -1304,7 +1304,9 @@ fn setup(app: &AppHandle) {
     // Cheap (no watcher yet, no scan): the first file scan uses these roots.
     providers.files.set_roots(loaded.config.file_roots.clone());
     let ranking = Arc::new(Ranking::load(picks_path()));
-    let history = Arc::new(History::load(history_path(), loaded.config.history));
+    // Off only because the config can't be read: the file stays as it is.
+    let paused = loaded.paused && !loaded.config.history;
+    let history = Arc::new(if paused { History::paused(history_path()) } else { History::load(history_path(), loaded.config.history) });
     let pins = Arc::new(Pins::load(pins_path()));
     let engine = Arc::new(build_engine(
         &providers,
@@ -1401,6 +1403,9 @@ fn setup(app: &AppHandle) {
 
     start_login(app, first_run);
 
+    if loaded.paused {
+        read_config_later(app, path.clone());
+    }
     let watch_handle = app.clone();
     if let Ok(w) = config::watch(path, move || reload_config(&watch_handle)) {
         *app.state::<AppState>().watcher.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
@@ -1410,12 +1415,30 @@ fn setup(app: &AppHandle) {
     report::event(report::Kind::Start, &format!("Flick {} started", app.package_info().version));
 }
 
+/// The config could not be used at start. When that was only because another
+/// program held the file, it is loaded as soon as it can be read; a mistake in
+/// it is waited out by the watcher.
+fn read_config_later(app: &AppHandle, path: std::path::PathBuf) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        for wait in [1, 2, 5, 10].into_iter().chain(std::iter::repeat(30)) {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                if config::parse(&text).is_ok() {
+                    reload_config(&app);
+                }
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+    });
+}
+
 /// Start at login, in the background (Task Scheduler and the registry block):
 /// the first run, or the first start after a manual upgrade removed it (the
 /// uninstaller's restore marker), turns it on; any other start moves an old
 /// install (Run value, or a task for another exe) over; then the tray's check
-/// mark follows the real state. Debug builds only read: they would register
-/// the debug exe.
+/// mark follows the real state. Debug builds, and copies that were never
+/// installed, only read: they would register their own exe.
 fn start_login(app: &AppHandle, first_run: bool) {
     let app = app.clone();
     std::thread::spawn(move || {
@@ -1423,7 +1446,7 @@ fn start_login(app: &AppHandle, first_run: bool) {
         let marker = login_task::restore_marker(&config::config_path());
         let on = match std::env::current_exe() {
             Ok(exe) if !cfg!(debug_assertions) => {
-                let restore = marker.exists();
+                let restore = login_task::LoginStart::installed(s, &exe) && marker.exists();
                 let on = login_task::at_start(s, first_run || restore, &exe);
                 if restore {
                     let _ = std::fs::remove_file(&marker);
@@ -2735,8 +2758,8 @@ mod tests {
         let picks = tempfile::tempdir().unwrap();
         std::fs::create_dir(picks.path().join("alpha")).unwrap();
         let good = Config { shortcuts: vec![picker("proj", picks.path())], ..Config::default() };
-        let parsed = config::Loaded { config: good.clone(), error: None };
-        let broken = config::Loaded { config: good.clone(), error: Some("config.toml: bad".into()) };
+        let parsed = config::Loaded { config: good.clone(), error: None, paused: false };
+        let broken = config::Loaded { config: good.clone(), error: Some("config.toml: bad".into()), paused: false };
         let loads = providers::shortcuts::pick_loads;
 
         // Tray Reload, config parses: the new config with the new distro.

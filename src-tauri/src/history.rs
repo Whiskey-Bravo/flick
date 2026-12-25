@@ -29,6 +29,8 @@ struct HistoryFile {
 
 struct State {
     enabled: bool,
+    /// Off for now, with the file not read and not deleted.
+    paused: bool,
     data: HistoryFile,
 }
 
@@ -47,7 +49,14 @@ impl History {
             let _ = std::fs::remove_file(&path);
             HistoryFile::default()
         };
-        Self { state: Mutex::new(State { enabled, data }), save_lock: Mutex::new(()), path }
+        Self { state: Mutex::new(State { enabled, paused: false, data }), save_lock: Mutex::new(()), path }
+    }
+
+    /// Off until [`History::set_enabled`] says what the user wants: nothing is
+    /// recorded, and the file stays.
+    pub fn paused(path: PathBuf) -> Self {
+        let state = State { enabled: false, paused: true, data: HistoryFile::default() };
+        Self { state: Mutex::new(state), save_lock: Mutex::new(()), path }
     }
 
     /// A launch (provider and id), the search it came from, or both, in one save.
@@ -173,6 +182,9 @@ impl History {
         {
             let mut state = self.lock_state();
             state.enabled = on;
+            if std::mem::take(&mut state.paused) && on {
+                state.data = load_json::<HistoryFile>(&self.path).unwrap_or_default();
+            }
             if !on {
                 state.data = HistoryFile::default();
             }
@@ -213,6 +225,20 @@ mod tests {
 
     fn history_in(dir: &tempfile::TempDir) -> History {
         History::load(dir.path().join("history.json"), true)
+    }
+
+    #[test]
+    fn paused_records_nothing_and_leaves_the_file_for_later() {
+        let dir = tempfile::tempdir().unwrap();
+        history_in(&dir).record_launch("apps", "a");
+        let h = History::paused(dir.path().join("history.json"));
+        h.record_launch("apps", "b");
+        assert!(h.recents().is_empty());
+        h.set_enabled(true);
+        assert_eq!(recent_ids(&h), ["a"]);
+        let off = History::paused(dir.path().join("history.json"));
+        off.set_enabled(false);
+        assert!(!dir.path().join("history.json").exists(), "really off: deleted");
     }
 
     fn recent_ids(h: &History) -> Vec<String> {

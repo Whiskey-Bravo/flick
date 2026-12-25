@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::dirs::Clock;
-use crate::ranking::{load_json, save_json_durable};
+use crate::ranking::{read_json, save_json_durable, set_aside};
 
 /// Characters of reminder text kept.
 pub const MAX_TEXT: usize = 200;
@@ -93,6 +93,9 @@ pub fn from_unix(secs: i64) -> SystemTime {
 /// Flick from this clock: a hand edit, or the clock is behind (a CMOS reset, a
 /// VM resumed before its time sync). They wait in [`State::ahead`].
 const SLACK: Duration = Duration::from_secs(24 * 3600);
+
+/// How soon a file that could not be read is tried again.
+const UNREAD_RETRY: Duration = Duration::from_secs(5);
 
 /// The latest due, in Unix seconds, that Flick could have set by `now`.
 fn latest_due(now: SystemTime) -> i64 {
@@ -192,7 +195,9 @@ impl Reminders {
 
     fn keep(&self, due: SystemTime, text: &str, timer: bool, pomodoro: bool) -> Result<Reminder, String> {
         let mut st = self.lock();
-        self.load(&mut st);
+        if !self.load(&mut st) {
+            return Err(SAVE_FAILED.to_string());
+        }
         let text = text.chars().take(MAX_TEXT).collect();
         let r = Reminder { id: st.next_id, due: unix_ceil(due), text, timer, pomodoro };
         let at = st.items.partition_point(|x| x.due <= r.due);
@@ -258,14 +263,22 @@ impl Reminders {
     /// one is kept as `.corrupt`). Items due further ahead than Flick sets wait
     /// in [`State::ahead`]; items due past year 9999 are dropped and repeated
     /// ids renumbered (then the file is rewritten by the thread).
-    fn load(&self, st: &mut State) {
+    /// False while the file is there but can't be read: nothing may be saved
+    /// over it then, and the next call tries again.
+    fn load(&self, st: &mut State) -> bool {
         if st.loaded {
-            return;
+            return true;
         }
-        let read = load_json::<FileIn>(&self.path)
-            .filter(|f| f.version == VERSION)
-            .map(|f| f.items)
-            .unwrap_or_default();
+        let read = match read_json::<FileIn>(&self.path) {
+            Err(_) => return false,
+            Ok(Some(f)) if f.version == VERSION => f.items,
+            Ok(Some(_)) => {
+                // Another version of Flick's: kept, but not used.
+                set_aside(&self.path);
+                vec![]
+            }
+            Ok(None) => vec![],
+        };
         let now = (self.now)();
         let latest = latest_due(now);
         let possible = |r: &&Reminder| r.due <= latest || jiff::Timestamp::from_second(r.due).is_ok();
@@ -291,6 +304,7 @@ impl Reminders {
         st.loaded = true;
         st.dirty = changed;
         self.publish(st);
+        true
     }
 
     /// Shows the items (see [`Reminders::publish`]), saves them and records
@@ -366,6 +380,11 @@ impl Reminders {
         if st.dirty {
             self.persist(&mut st);
         }
+        if !self.load(&mut st) {
+            // Tried again soon; what is overdue then counts as missed (`run`).
+            drop(self.wake.wait_timeout(st, UNREAD_RETRY.min(self.max_sleep)));
+            return vec![];
+        }
         let due = self.take_due(&mut st);
         if !due.is_empty() {
             return due;
@@ -398,20 +417,15 @@ fn ring_list(items: Vec<Reminder>) -> Vec<Reminder> {
 
 /// The thread: fires outside the lock, after the save.
 fn run(weak: Weak<Reminders>) {
-    let Some(me) = weak.upgrade() else { return };
-    let missed = {
-        let mut st = me.lock();
-        // Only what was already overdue when the file was read is "missed";
-        // anything set since fires normally, even if this thread starts late
-        // or the clock went back meanwhile.
-        me.take_missed(&mut st)
-    };
-    for r in &ring_list(missed) {
-        me.fire_one(&format!("Missed: {}", body(r)));
-    }
-    drop(me);
     loop {
         let Some(me) = weak.upgrade() else { return };
+        // Only what was already overdue when the file was read is "missed";
+        // anything set since fires normally, even if this thread starts late
+        // or the clock went back meanwhile. Nothing after the first read.
+        let missed = me.take_missed(&mut me.lock());
+        for r in &ring_list(missed) {
+            me.fire_one(&format!("Missed: {}", body(r)));
+        }
         for r in ring_list(me.wait_once()) {
             me.fire_one(&body(&r));
         }
@@ -775,6 +789,36 @@ mod tests {
         assert_eq!(g.r.pending(), vec![r]);
         let aside = g.dir.path().join("reminders.json.corrupt");
         assert_eq!(std::fs::read_to_string(aside).unwrap(), "not json {", "kept for the user");
+    }
+
+    #[test]
+    fn a_file_that_cant_be_read_is_never_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let g = rig(None);
+        let path = g.path();
+        let old = g.r.add(g.now() + Duration::from_secs(60), "old", false).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let now = g.now();
+        let next = Reminders::with_max_sleep(path.clone(), Arc::new(move || now), Arc::new(|_: &str| {}), Duration::from_millis(10));
+        assert_eq!(next.add(now + Duration::from_secs(90), "new", false).unwrap_err(), SAVE_FAILED);
+        next.start();
+        drop(held);
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !next.ready() {
+            assert!(std::time::Instant::now() < end, "never tried again");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(next.pending(), vec![old]);
+    }
+
+    #[test]
+    fn a_file_of_another_version_is_set_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = r#"{"version":99,"items":[]}"#;
+        std::fs::write(dir.path().join("reminders.json"), text).unwrap();
+        let g = rig_in(dir, None);
+        g.r.add(g.now() + Duration::from_secs(60), "pizza", false).unwrap();
+        assert_eq!(std::fs::read_to_string(g.dir.path().join("reminders.json.corrupt")).unwrap(), text);
     }
 
     #[test]
