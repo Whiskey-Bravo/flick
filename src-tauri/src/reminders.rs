@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::dirs::Clock;
-use crate::ranking::{read_json, save_json_durable, set_aside};
+use crate::ranking::{read_json, save_json_durable, set_aside, UNREAD_RETRY};
 
 /// Characters of reminder text kept.
 pub const MAX_TEXT: usize = 200;
@@ -93,9 +93,6 @@ pub fn from_unix(secs: i64) -> SystemTime {
 /// Flick from this clock: a hand edit, or the clock is behind (a CMOS reset, a
 /// VM resumed before its time sync). They wait in [`State::ahead`].
 const SLACK: Duration = Duration::from_secs(24 * 3600);
-
-/// How soon a file that could not be read is tried again.
-const UNREAD_RETRY: Duration = Duration::from_secs(5);
 
 /// The latest due, in Unix seconds, that Flick could have set by `now`.
 fn latest_due(now: SystemTime) -> i64 {
@@ -383,6 +380,10 @@ impl Reminders {
         if !self.load(&mut st) {
             // Tried again soon; what is overdue then counts as missed (`run`).
             drop(self.wake.wait_timeout(st, UNREAD_RETRY.min(self.max_sleep)));
+            return vec![];
+        }
+        if !st.overdue.is_empty() {
+            // Read only just now: `run` rings these as missed.
             return vec![];
         }
         let due = self.take_due(&mut st);
@@ -809,6 +810,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(next.pending(), vec![old]);
+    }
+
+    #[test]
+    fn overdue_items_of_a_late_read_are_left_for_the_missed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let due = unix_floor(t0()).0 - 60;
+        let text = format!(r#"{{"version":1,"items":[{{"id":1,"due":{due},"text":"pizza","timer":false}}]}}"#);
+        std::fs::write(dir.path().join("reminders.json"), text).unwrap();
+        let g = rig_in(dir, FAST);
+        assert!(g.r.wait_once().is_empty());
+        assert_eq!(g.r.take_missed(&mut g.r.lock()).len(), 1);
     }
 
     #[test]

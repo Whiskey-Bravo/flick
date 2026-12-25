@@ -144,6 +144,9 @@ pub(crate) fn load_json<T: DeserializeOwned>(path: &Path) -> Option<T> {
     read_json(path).ok().flatten()
 }
 
+/// How soon a file that is there but could not be read is tried again.
+pub(crate) const UNREAD_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Reads the JSON file at `path`; None when it is missing or does not parse. A
 /// file that was read but does not parse is renamed to `<name>.corrupt` first,
 /// so the next save cannot write over what is left of it. An error when it is

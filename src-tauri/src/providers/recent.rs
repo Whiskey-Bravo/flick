@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use super::path::{act_on_entry, entry_row, inert_row, item_from_id, loaded, open_entry, rename_entry, score_in_order, FOLDER_NOT_FOUND};
 use crate::clipboard::Clipboard;
@@ -16,6 +16,8 @@ use crate::provider::{Action, HelpLine, Modifier, Outcome, Provider, Query, Resu
 
 /// Rows each list keeps before filtering.
 const NEWEST: usize = 20;
+/// How long one read of the Recent list waits for other computers, in all.
+const NETWORK_WAIT: Duration = Duration::from_millis(500);
 /// `dl`.
 pub const DOWNLOADS_ROUTE: Route = Route { prefix: "dl", needs_space: true };
 /// `recent`.
@@ -130,25 +132,46 @@ pub struct RecentEntry {
     pub opened: SystemTime,
 }
 
+/// [`FileSystem::kind`] on a thread of its own; `None` when there is no answer
+/// within `wait` (the thread ends whenever Windows gives up).
+fn kind_within(fs: &Arc<dyn FileSystem>, path: &Path, wait: Duration) -> Option<Option<bool>> {
+    if wait.is_zero() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (fs, path) = (Arc::clone(fs), path.to_path_buf());
+    std::thread::spawn(move || {
+        let _ = tx.send(fs.kind(&path));
+    });
+    rx.recv_timeout(wait).ok()
+}
+
 /// The Recent folder's links, newest first, resolved: links without a
-/// target, missing targets (not looked for on the network) and repeats are skipped; at most [`NEWEST`].
-fn read_recent(fs: &dyn FileSystem, links: &dyn Links, folder: &Path) -> Result<Vec<RecentEntry>, ReadError> {
+/// target, missing targets and repeats are skipped; at most [`NEWEST`].
+/// Targets on the network get [`NETWORK_WAIT`] in all, then the rest are
+/// listed unseen: a server that is off would hold up the whole list.
+fn read_recent(fs: &Arc<dyn FileSystem>, links: &dyn Links, folder: &Path) -> Result<Vec<RecentEntry>, ReadError> {
     let mut lnks: Vec<DirEntry> =
         fs.read_dir(folder)?.into_iter().filter(|e| !e.is_dir && e.name.to_lowercase().ends_with(".lnk")).collect();
     lnks.sort_by(|a, b| b.modified.cmp(&a.modified));
     let mut seen = HashSet::new();
     let mut out = Vec::new();
+    let mut network_wait = NETWORK_WAIT;
     for lnk in lnks {
         if out.len() == NEWEST {
             break;
         }
         let link = folder.join(&lnk.name);
         let Some(target) = links.target(&link) else { continue };
-        // One on a server that is off would hold up the whole list: opening it tells.
-        let is_dir = if crate::dirs::on_network(&target) { links.says_dir(&link) } else {
-            let Some(is_dir) = fs.kind(&target) else { continue };
-            is_dir
+        let kind = if crate::dirs::on_network(&target) {
+            let asked = Instant::now();
+            let kind = kind_within(fs, &target, network_wait);
+            network_wait = network_wait.saturating_sub(asked.elapsed());
+            kind.unwrap_or_else(|| Some(links.says_dir(&link)))
+        } else {
+            fs.kind(&target)
         };
+        let Some(is_dir) = kind else { continue };
         if !seen.insert(folder_key(&target)) {
             continue;
         }
@@ -221,7 +244,7 @@ impl Provider for RecentProvider {
         let (fs, links, dir) = (Arc::clone(&self.fs), Arc::clone(&self.links), folder.clone());
         // COM is held for the whole read: each link's target then costs a
         // reference count, not a COM load and unload.
-        let load = self.store.get(&folder_key(folder), move || crate::launch::with_com(|| read_recent(&*fs, &*links, &dir)));
+        let load = self.store.get(&folder_key(folder), move || crate::launch::with_com(|| read_recent(&fs, &*links, &dir)));
         let entries = match loaded(self.name(), load, &folder.to_string_lossy()) {
             Ok(entries) => entries,
             Err(rows) => return rows,
@@ -464,10 +487,33 @@ mod tests {
     }
 
     #[test]
-    fn a_target_on_the_network_is_listed_without_looking_for_it() {
-        let entries = vec![DirEntry { modified: mins_ago(1), ..file("plan.lnk", 1) }];
-        let r = recent_rig(entries, |_, links| links.add(&lnk("plan.lnk"), r"\\nas\share\plan.txt"));
-        assert_eq!(titles(&ready(&r.p, &r.rx, "")), ["plan.txt"]);
+    fn a_target_on_the_network_is_skipped_only_when_its_server_says_it_is_gone() {
+        struct Off(FakeFs);
+        impl FileSystem for Off {
+            fn read_dir(&self, dir: &Path) -> Result<Vec<DirEntry>, ReadError> {
+                self.0.read_dir(dir)
+            }
+            fn kind(&self, path: &Path) -> Option<bool> {
+                if path.starts_with(r"\\off\share") {
+                    std::thread::sleep(Duration::from_secs(3));
+                }
+                self.0.kind(path)
+            }
+        }
+        let fs = FakeFs::default();
+        let links = FakeLinks::default();
+        let targets = [r"\\nas\share\a.txt", r"\\nas\share\gone.txt", r"\\off\share\b.txt", r"\\off\share\c.txt"];
+        fs.add_dir(RECENT, (0..4).map(|i| DirEntry { modified: mins_ago(i + 1), ..file(&format!("{i}.lnk"), 1) }).collect());
+        fs.set_kind(targets[0], Some(false));
+        for (i, target) in targets.iter().enumerate() {
+            links.add(&lnk(&format!("{i}.lnk")), target);
+        }
+        let fs: Arc<dyn FileSystem> = Arc::new(Off(fs));
+        let asked = Instant::now();
+        let read = read_recent(&fs, &links, Path::new(RECENT)).unwrap();
+        assert!(asked.elapsed() < Duration::from_secs(2), "one wait for all");
+        let paths: Vec<_> = read.iter().map(|e| e.path.to_str().unwrap()).collect();
+        assert_eq!(paths, [targets[0], targets[2], targets[3]]);
     }
 
     #[test]

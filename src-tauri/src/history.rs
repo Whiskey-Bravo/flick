@@ -9,7 +9,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 
 use crate::file_ops::{moved_id, same_item};
-use crate::ranking::{load_json, save_json};
+use crate::ranking::{read_json, save_json};
 
 const MAX_SEARCHES: usize = 50;
 const MAX_RECENTS: usize = 5;
@@ -41,10 +41,14 @@ pub struct History {
 }
 
 impl History {
-    /// Missing or corrupt file -> empty (a corrupt one is kept as `.corrupt`). Disabled: starts empty and deletes the file.
+    /// Missing or corrupt file -> empty (a corrupt one is kept as `.corrupt`);
+    /// one that can't be read now -> [`History::paused`]. Disabled: starts empty and deletes the file.
     pub fn load(path: PathBuf, enabled: bool) -> Self {
         let data = if enabled {
-            load_json::<HistoryFile>(&path).unwrap_or_default()
+            match read_json::<HistoryFile>(&path) {
+                Ok(read) => read.unwrap_or_default(),
+                Err(_) => return Self::paused(path),
+            }
         } else {
             let _ = std::fs::remove_file(&path);
             HistoryFile::default()
@@ -165,6 +169,13 @@ impl History {
     }
 
     pub fn clear(&self) {
+        {
+            let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_paused() {
+                let _ = std::fs::remove_file(&self.path);
+                return;
+            }
+        }
         self.change(|data| {
             data.searches.clear();
             data.recents.clear();
@@ -175,16 +186,49 @@ impl History {
         self.lock_state().enabled
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.lock_state().paused
+    }
+
+    /// Ends the pause with what the file holds; false when it can't be read
+    /// now, and the pause goes on. With `save_lock` held.
+    fn resume(&self) -> bool {
+        let Ok(read) = read_json::<HistoryFile>(&self.path) else { return false };
+        *self.lock_state() = State { enabled: true, paused: false, data: read.unwrap_or_default() };
+        true
+    }
+
+    /// For a history that is on but still paused, because its file could not
+    /// be read: tries again in the background until it can, or until it is
+    /// switched off.
+    pub fn resume_later(self: &Arc<Self>) {
+        if !self.is_paused() {
+            return;
+        }
+        let this = Arc::clone(self);
+        std::thread::spawn(move || loop {
+            std::thread::sleep(crate::ranking::UNREAD_RETRY);
+            let _saving = this.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !this.is_paused() || this.resume() {
+                return;
+            }
+        });
+    }
+
     /// Off: empties the lists and deletes the file; records become no-ops.
+    /// On after a pause: the file is read now ([`History::resume_later`] when
+    /// that fails).
     pub fn set_enabled(&self, on: bool) {
         // Serialised with writers so a late save cannot recreate the file.
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if on && self.is_paused() {
+            self.resume();
+            return;
+        }
         {
             let mut state = self.lock_state();
             state.enabled = on;
-            if std::mem::take(&mut state.paused) && on {
-                state.data = load_json::<HistoryFile>(&self.path).unwrap_or_default();
-            }
+            state.paused = false;
             if !on {
                 state.data = HistoryFile::default();
             }
@@ -239,6 +283,33 @@ mod tests {
         let off = History::paused(dir.path().join("history.json"));
         off.set_enabled(false);
         assert!(!dir.path().join("history.json").exists(), "really off: deleted");
+    }
+
+    #[test]
+    fn clearing_a_paused_history_deletes_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        history_in(&dir).record_launch("apps", "a");
+        let h = History::paused(dir.path().join("history.json"));
+        h.clear();
+        h.set_enabled(true);
+        assert!(h.is_enabled() && h.recents().is_empty());
+    }
+
+    #[test]
+    fn a_history_that_cant_be_read_stays_paused_and_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.json");
+        history_in(&dir).record_launch("apps", "a");
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let h = history_in(&dir);
+        assert!(h.is_paused());
+        h.set_enabled(true);
+        assert!(h.is_paused(), "still held");
+        h.record_launch("apps", "b");
+        drop(held);
+        h.set_enabled(true);
+        assert_eq!(recent_ids(&h), ["a"]);
     }
 
     fn recent_ids(h: &History) -> Vec<String> {

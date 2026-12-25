@@ -1304,10 +1304,16 @@ fn setup(app: &AppHandle) {
     // Cheap (no watcher yet, no scan): the first file scan uses these roots.
     providers.files.set_roots(loaded.config.file_roots.clone());
     let ranking = Arc::new(Ranking::load(picks_path()));
-    // Off only because the config can't be read: the file stays as it is.
-    let paused = loaded.paused && !loaded.config.history;
-    let history = Arc::new(if paused { History::paused(history_path()) } else { History::load(history_path(), loaded.config.history) });
+    // With a config that can't be used, the file stays as it is: whether it is
+    // wanted is not sure, and the shortcuts it names are missing. `reload_with`
+    // ends that pause.
+    let history = if loaded.paused { History::paused(history_path()) } else { History::load(history_path(), loaded.config.history) };
+    let history = Arc::new(history);
+    if !loaded.paused {
+        history.resume_later();
+    }
     let pins = Arc::new(Pins::load(pins_path()));
+    pins.read_later();
     let engine = Arc::new(build_engine(
         &providers,
         Box::new(SystemPower),
@@ -1438,15 +1444,22 @@ fn read_config_later(app: &AppHandle, path: std::path::PathBuf) {
 /// uninstaller's restore marker), turns it on; any other start moves an old
 /// install (Run value, or a task for another exe) over; then the tray's check
 /// mark follows the real state. Debug builds, and copies that were never
-/// installed, only read: they would register their own exe.
+/// installed, only read: they would register their own exe. Their first run
+/// leaves the marker, for the Flick that is installed later.
 fn start_login(app: &AppHandle, first_run: bool) {
     let app = app.clone();
     std::thread::spawn(move || {
         let s = &login_task::WindowsLoginStart;
         let marker = login_task::restore_marker(&config::config_path());
-        let on = match std::env::current_exe() {
-            Ok(exe) if !cfg!(debug_assertions) => {
-                let restore = login_task::LoginStart::installed(s, &exe) && marker.exists();
+        let exe = std::env::current_exe();
+        let installed = !cfg!(debug_assertions) && exe.as_ref().is_ok_and(|exe| login_task::LoginStart::installed(s, exe));
+        if first_run && !installed {
+            // The first run of an installed Flick is still to come.
+            let _ = std::fs::write(&marker, b"");
+        }
+        let on = match exe {
+            Ok(exe) if installed => {
+                let restore = marker.exists();
                 let on = login_task::at_start(s, first_run || restore, &exe);
                 if restore {
                     let _ = std::fs::remove_file(&marker);
@@ -1751,7 +1764,10 @@ fn reload_with(app: &AppHandle, detection: Option<wsl_detect::Detection>) {
     }
     // Under the config lock, so concurrent reloads apply the switch in order.
     // At most one `remove_file`, and only when the switch changed.
-    if loaded.config.history != config.history {
+    // A paused history waits for the shortcuts below: without them the bar
+    // would forget the ones it names.
+    let resume = loaded.error.is_none() && state.history.is_paused();
+    if loaded.config.history != config.history && !resume {
         state.history.set_enabled(loaded.config.history);
     }
     let p = &state.providers;
@@ -1786,6 +1802,12 @@ fn reload_with(app: &AppHandle, detection: Option<wsl_detect::Detection>) {
     drop(config);
     if let Some(staged) = staged {
         state.providers.shortcuts.apply(staged);
+    }
+    if resume {
+        // Under the config lock again: by the switch now in force.
+        let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
+        state.history.set_enabled(config.history);
+        state.history.resume_later();
     }
     // After the direct keys and the shortcuts are in, so the Hotkeys status
     // read on this is fresh. It carries nothing, so its order needs no lock.

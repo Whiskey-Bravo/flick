@@ -437,7 +437,8 @@ struct Ending(std::rc::Rc<std::cell::Cell<windows::core::HRESULT>>);
 
 impl Ending_Impl {
     fn ended(&self, code: windows::core::HRESULT) -> windows::core::Result<()> {
-        if code.is_err() {
+        // The first one is the reason; a folder then fails because of it.
+        if code.is_err() && self.0.get().is_ok() {
             self.0.set(code);
         }
         Ok(())
@@ -793,6 +794,14 @@ mod tests {
         drop(held);
         assert_eq!(SystemFileOps.rename(&path, "new.txt").unwrap(), dir.path().join("new.txt"));
         assert!(dir.path().join("new.txt").exists());
+        let folder = dir.path().join("Folder");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("in.txt"), "x").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(folder.join("in.txt")).unwrap();
+        assert_eq!(SystemFileOps.recycle(&folder).unwrap_err(), "Couldn't delete Folder: it's open in another program");
+        assert_eq!(SystemFileOps.rename(&folder, "New").unwrap_err(), "Couldn't rename Folder: it's open in another program");
+        drop(held);
+        assert!(folder.join("in.txt").exists());
     }
 
     #[test]

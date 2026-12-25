@@ -1,7 +1,10 @@
 //! Pins: items the user pinned, in pin order, persisted to `pins.json`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{path::PathBuf, sync::Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -39,14 +42,40 @@ impl Pins {
 
     /// Before a change, with `save_lock` held: when the file could not be read
     /// at start, its pins are read now, so that they are not written over.
+    /// Pins set meanwhile go after them.
     fn catch_up(&self) {
         if !self.unread.load(Ordering::SeqCst) {
             return;
         }
         if let Ok(read) = read_json::<PinsFile>(&self.path) {
-            *self.pins.lock().unwrap_or_else(|e| e.into_inner()) = read.map(|f| f.pins).unwrap_or_default();
+            let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
+            let mut all = read.map(|f| f.pins).unwrap_or_default();
+            for pin in pins.drain(..) {
+                if !all.contains(&pin) {
+                    all.push(pin);
+                }
+            }
+            *pins = all;
             self.unread.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// When the file could not be read at start: tries again in the
+    /// background until it can.
+    pub fn read_later(self: &Arc<Self>) {
+        if !self.unread.load(Ordering::SeqCst) {
+            return;
+        }
+        let this = Arc::clone(self);
+        std::thread::spawn(move || {
+            while this.unread.load(Ordering::SeqCst) {
+                std::thread::sleep(crate::ranking::UNREAD_RETRY);
+                let _saving = this.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+                this.catch_up();
+                let pins = this.pins.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                this.save(pins);
+            }
+        });
     }
 
     /// A failed save is ignored: the in-memory state is kept.
@@ -61,24 +90,21 @@ impl Pins {
     /// released before the disk write; writers are serialised.
     pub fn toggle(&self, provider: &str, id: &str) -> bool {
         let _saving = self.save_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // What the user saw and wants changed, before the file is caught up with.
+        let pin_it = !self.is_pinned(provider, id);
         self.catch_up();
-        let (now_pinned, snapshot) = {
+        let snapshot = {
             let mut pins = self.pins.lock().unwrap_or_else(|e| e.into_inner());
             let pin = Pin { provider: provider.into(), id: id.into() };
-            let now_pinned = match pins.iter().position(|p| *p == pin) {
-                Some(i) => {
-                    pins.remove(i);
-                    false
-                }
-                None => {
-                    pins.push(pin);
-                    true
-                }
-            };
-            (now_pinned, pins.clone())
+            if !pin_it {
+                pins.retain(|p| *p != pin);
+            } else if !pins.contains(&pin) {
+                pins.push(pin);
+            }
+            pins.clone()
         };
         self.save(snapshot);
-        now_pinned
+        pin_it
     }
 
     /// Moves a pin one place up or down; a no-op at the ends or for an unknown
@@ -177,8 +203,8 @@ mod tests {
         p.toggle("apps", "b"); // still held: not saved
         drop(held);
         assert_eq!(Pins::load(path.clone()).list(), [pair("apps", "a")]);
-        assert!(p.toggle("apps", "c"));
-        assert_eq!(Pins::load(path).list(), [pair("apps", "a"), pair("apps", "c")]);
+        assert!(p.toggle("apps", "a"), "it looked unpinned: pinned, not taken away");
+        assert_eq!(Pins::load(path).list(), [pair("apps", "a"), pair("apps", "b")]);
     }
 
     #[test]
