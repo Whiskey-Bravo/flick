@@ -238,7 +238,7 @@ export const initial: State = {
 // still pointer fire mouse events with the same coordinates.
 export type Point = { x: number; y: number };
 export function movedEnough(prev: Point | null, next: Point): boolean {
-  return !prev || prev.x !== next.x || prev.y !== next.y;
+  return prev !== null && (prev.x !== next.x || prev.y !== next.y);
 }
 
 // Text for a failed activation: the item's title, then the back end's message.

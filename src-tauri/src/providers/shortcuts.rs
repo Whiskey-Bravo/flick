@@ -546,6 +546,11 @@ impl Provider for ShortcutsProvider {
         "shortcuts"
     }
 
+    /// The config's definitions are in (their folders are read first).
+    fn ready(&self) -> bool {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).ticket > 0
+    }
+
     /// `shortcut:<name>` of a pick shortcut that is currently defined.
     fn owns_scope(&self, scope: &str) -> bool {
         let st = self.state.read().unwrap_or_else(|e| e.into_inner());

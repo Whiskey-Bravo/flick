@@ -845,11 +845,14 @@ listWrap.addEventListener(
 
 // Hover selects only when the pointer really moved: rows replaced under a still
 // pointer fire mouse events too, and must not steal the keyboard selection.
+// Where the pointer was; forgotten on every show, so that one resting where
+// the bar opens is not taken for a movement.
 let lastPointer: Point | null = null;
-list.addEventListener("mousemove", (e) => {
+document.addEventListener("mousemove", (e) => {
   const at = { x: e.clientX, y: e.clientY };
-  if (!movedEnough(lastPointer, at)) return;
+  const moved = movedEnough(lastPointer, at);
   lastPointer = at;
+  if (!moved) return;
   const index = rowIndex(e);
   // Dispatching re-renders the rows, which would swallow a click in progress.
   if (index !== null && index !== state.selected && !state.menu) dispatch({ type: "hover", index });
@@ -896,6 +899,7 @@ const afterShow = (event: Event) => {
   const handled = performance.now();
   forgetFailedIcons(failedIcons); // a failed icon is asked for again
   drawn.clear();
+  lastPointer = null;
   shows++; // drop activation results from before this show
   querySeq++; // drop answers to queries from before this show
   jumpNext = true; // nothing glides in from where it was when the bar closed

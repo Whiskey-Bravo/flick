@@ -31,7 +31,10 @@ pub struct NowPlayingProvider {
 /// `Spotify` for `Spotify.exe`, `ZuneMusic` for `Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic`.
 pub fn app_name(id: &str) -> String {
     let id = id.rsplit('!').next().unwrap_or(id);
-    let id = if id.len() > 4 && id[id.len() - 4..].eq_ignore_ascii_case(".exe") { &id[..id.len() - 4] } else { id };
+    let id = match id.len().checked_sub(4).and_then(|at| id.split_at_checked(at)) {
+        Some((name, end)) if !name.is_empty() && end.eq_ignore_ascii_case(".exe") => name,
+        _ => id,
+    };
     id.rsplit('.').next().unwrap_or(id).to_string()
 }
 
@@ -252,5 +255,6 @@ mod tests {
         assert_eq!(app_name("MSEdge"), "MSEdge");
         assert_eq!(app_name("Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic"), "ZuneMusic");
         assert_eq!(app_name(""), "");
+        assert_eq!(app_name("M\u{fc}sik"), "M\u{fc}sik");
     }
 }

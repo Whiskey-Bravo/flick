@@ -813,7 +813,7 @@ describe("mouse and menu", () => {
   });
 
   it("movedEnough only reports real movement", () => {
-    expect(movedEnough(null, { x: 1, y: 2 })).toBe(true);
+    expect(movedEnough(null, { x: 1, y: 2 })).toBe(false); // the first one only says where it is
     expect(movedEnough({ x: 1, y: 2 }, { x: 1, y: 2 })).toBe(false);
     expect(movedEnough({ x: 1, y: 2 }, { x: 1, y: 3 })).toBe(true);
   });

@@ -131,7 +131,7 @@ pub struct RecentEntry {
 }
 
 /// The Recent folder's links, newest first, resolved: links without a
-/// target, missing targets and repeats are skipped; at most [`NEWEST`].
+/// target, missing targets (not looked for on the network) and repeats are skipped; at most [`NEWEST`].
 fn read_recent(fs: &dyn FileSystem, links: &dyn Links, folder: &Path) -> Result<Vec<RecentEntry>, ReadError> {
     let mut lnks: Vec<DirEntry> =
         fs.read_dir(folder)?.into_iter().filter(|e| !e.is_dir && e.name.to_lowercase().ends_with(".lnk")).collect();
@@ -142,8 +142,13 @@ fn read_recent(fs: &dyn FileSystem, links: &dyn Links, folder: &Path) -> Result<
         if out.len() == NEWEST {
             break;
         }
-        let Some(target) = links.target(&folder.join(&lnk.name)) else { continue };
-        let Some(is_dir) = fs.kind(&target) else { continue };
+        let link = folder.join(&lnk.name);
+        let Some(target) = links.target(&link) else { continue };
+        // One on a server that is off would hold up the whole list: opening it tells.
+        let is_dir = if crate::dirs::on_network(&target) { links.says_dir(&link) } else {
+            let Some(is_dir) = fs.kind(&target) else { continue };
+            is_dir
+        };
         if !seen.insert(folder_key(&target)) {
             continue;
         }
@@ -456,6 +461,13 @@ mod tests {
         assert_eq!(rows[1].actions, crate::file_ops::menu(true, false, false, false));
         assert_eq!((rows[0].folder.as_str(), rows[1].folder.as_str()), ("", format!(r"{DOCS}\").as_str()));
         assert_eq!(titles(&ready(&r.p, &r.rx, "doc")), ["Documents"]);
+    }
+
+    #[test]
+    fn a_target_on_the_network_is_listed_without_looking_for_it() {
+        let entries = vec![DirEntry { modified: mins_ago(1), ..file("plan.lnk", 1) }];
+        let r = recent_rig(entries, |_, links| links.add(&lnk("plan.lnk"), r"\\nas\share\plan.txt"));
+        assert_eq!(titles(&ready(&r.p, &r.rx, "")), ["plan.txt"]);
     }
 
     #[test]

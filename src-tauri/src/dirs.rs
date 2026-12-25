@@ -40,6 +40,11 @@ pub trait KnownFolders: Send + Sync {
 pub trait Links: Send + Sync {
     /// The file-system path a `.lnk` points at.
     fn target(&self, lnk: &Path) -> Option<PathBuf>;
+    /// Whether that is a folder, as the `.lnk` itself says, without looking
+    /// at the target; false when it doesn't say.
+    fn says_dir(&self, _lnk: &Path) -> bool {
+        false
+    }
 }
 
 /// The current time (a fixed one in tests).
@@ -92,6 +97,30 @@ impl FileSystem for SystemFs {
     }
 }
 
+/// The target's attributes in a `.lnk` file's header ([MS-SHLLINK] 2.1): the
+/// header's length, 20 bytes, then the attributes.
+fn link_says_dir(head: &[u8; 28]) -> bool {
+    let word = |at: usize| u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    word(0) == 0x4C && word(24) & FILE_ATTRIBUTE_DIRECTORY != 0
+}
+
+/// Whether `path` is on another computer (`\\server\share`, a mapped drive):
+/// one that is off answers only after many seconds.
+pub fn on_network(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    match prefix.kind() {
+        Prefix::UNC(..) | Prefix::VerbatimUNC(..) => true,
+        Prefix::Disk(letter) | Prefix::VerbatimDisk(letter) => {
+            const DRIVE_REMOTE: u32 = 4;
+            let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+            // SAFETY: a NUL-terminated root; answered from memory.
+            unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(windows::core::PCWSTR(root.as_ptr())) == DRIVE_REMOTE }
+        }
+        _ => false,
+    }
+}
+
 /// Windows' own Downloads and Recent locations.
 pub struct SystemFolders;
 
@@ -125,6 +154,12 @@ pub struct ShellLinks;
 impl Links for ShellLinks {
     fn target(&self, lnk: &Path) -> Option<PathBuf> {
         crate::launch::shortcut_target(lnk.to_str()?).map(PathBuf::from)
+    }
+
+    fn says_dir(&self, lnk: &Path) -> bool {
+        use std::io::Read;
+        let mut head = [0u8; 28];
+        std::fs::File::open(lnk).and_then(|mut f| f.read_exact(&mut head)).is_ok() && link_says_dir(&head)
     }
 }
 
@@ -520,6 +555,24 @@ pub mod testing {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_says_whether_it_points_at_a_folder() {
+        let mut head = [0u8; 28];
+        head[0] = 0x4C;
+        assert!(!link_says_dir(&head));
+        head[24] = 0x10;
+        assert!(link_says_dir(&head));
+        head[0] = 0;
+        assert!(!link_says_dir(&head), "not a link");
+    }
+
+    #[test]
+    fn shares_are_on_the_network() {
+        assert!(on_network(Path::new(r"\\nas\share\a.txt")));
+        assert!(on_network(Path::new(r"\\?\UNC\nas\share\a.txt")));
+        assert!(!on_network(Path::new(r"a\b.txt")));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::{self, Receiver};
     use std::time::UNIX_EPOCH;

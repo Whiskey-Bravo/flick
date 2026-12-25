@@ -36,6 +36,10 @@ const COULD_NOT_SAVE: &str = "Could not save the QR code";
 /// The code for `text` and the side of the drawing in modules (quiet zone
 /// included), shared by the SVG and the PNG. `None` when it does not fit.
 fn layout(text: &str) -> Option<(QrCode, i32)> {
+    // The most any code holds (digits only): a huge clipboard is not even tried.
+    if text.len() > 7089 {
+        return None;
+    }
     let code = QrCode::encode_text(text, QrCodeEcc::Low).ok()?;
     let side = code.size() + 2 * QUIET;
     Some((code, side))
