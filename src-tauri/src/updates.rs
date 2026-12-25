@@ -219,8 +219,23 @@ pub fn on_change(app: AppHandle) -> Arc<dyn Fn() + Send + Sync> {
 
 const FIRST_CHECK_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
 const CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// How often the scheduler looks whether a check is due (the PC may have
+/// slept, or a switch been turned on).
+const LOOK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
-/// 10 s after start, then every 24 h: check when allowed. The config is read
+/// Whether the last check that worked is old enough for the next one.
+fn check_due(last: Option<jiff::Timestamp>, now: jiff::Timestamp) -> bool {
+    // A clock set back counts as due: better one check too many than none.
+    last.is_none_or(|t| !(0..CHECK_INTERVAL.as_secs() as i64).contains(&(now.as_second() - t.as_second())))
+}
+
+/// How long to wait after `failures` checks in a row that did not work.
+fn retry_after(failures: u32) -> std::time::Duration {
+    std::time::Duration::from_secs(60 * [1, 5, 15, 60][failures.clamp(1, 4) as usize - 1])
+}
+
+/// 10 s after start, then every 24 h: check when allowed; one that fails (no
+/// network yet) is tried again within the hour. The config is read
 /// afresh each time and not held while checking. Not started in debug builds.
 pub fn start_scheduler(app: &AppHandle) {
     if cfg!(debug_assertions) {
@@ -229,16 +244,17 @@ pub fn start_scheduler(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         std::thread::sleep(FIRST_CHECK_DELAY);
+        let mut failures = 0;
         loop {
             let state = app.state::<AppState>();
             let (check_updates, online) = {
                 let config = state.config.lock().unwrap_or_else(|e| e.into_inner());
                 (config.check_updates, config.online)
             };
-            if automatic_check_allowed(check_updates, online, cfg!(debug_assertions)) {
-                let _ = state.updates.check_now();
-            }
-            std::thread::sleep(CHECK_INTERVAL);
+            let allowed = automatic_check_allowed(check_updates, online, cfg!(debug_assertions));
+            let due = allowed && check_due(state.updates.last_check(), jiff::Timestamp::now());
+            failures = if due && state.updates.check_now().is_err() { failures + 1 } else { 0 };
+            std::thread::sleep(if failures > 0 { retry_after(failures) } else { LOOK_INTERVAL });
         }
     });
 }
@@ -324,6 +340,21 @@ pub(crate) mod tests {
             }),
         );
         (u, changes)
+    }
+
+    #[test]
+    fn a_check_is_due_a_day_after_the_last_one_that_worked() {
+        let at = |s| jiff::Timestamp::from_second(s).unwrap();
+        assert!(check_due(None, at(1_000_000)));
+        assert!(!check_due(Some(at(1_000_000)), at(1_000_000 + 3600)));
+        assert!(check_due(Some(at(1_000_000)), at(1_000_000 + 24 * 3600)));
+        assert!(check_due(Some(at(1_000_000)), at(900_000)), "the clock went back");
+    }
+
+    #[test]
+    fn a_failed_check_is_tried_again_within_the_hour() {
+        let minutes: Vec<u64> = (1..7).map(|n| retry_after(n).as_secs() / 60).collect();
+        assert_eq!(minutes, [1, 5, 15, 60, 60, 60]);
     }
 
     #[test]
